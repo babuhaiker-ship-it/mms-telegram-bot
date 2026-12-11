@@ -1,4 +1,4 @@
-hydrogram>=2.0.0
+hydrogram>=0.2.0
 tgcrypto>=1.2.5
 motor>=3.0.0; sys_platform != 'emscripten'
 beautifulsoup4>=4.12.0
