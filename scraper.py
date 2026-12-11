@@ -5,6 +5,7 @@ import logging
 from config import BASE_URL, API_TIMEOUT
 from task_queue import FloodWaitError
 from logging_setup import get_loggers, log_event
+from erome_scraper import fetch_erome_album_details
 
 logger, events_logger = get_loggers()
 
@@ -55,7 +56,10 @@ async def fetch_latest_albums(page: int = 1):
 
 
 async def fetch_album_details(album_url: str):
-    """Fetch video URL and/or images from album page."""
+    """Fetch video URL and/or images from album page, delegating to domain-specific scrapers if needed."""
+    if 'erome.com' in album_url.lower():
+        return await fetch_erome_album_details(album_url)
+
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT) as client:
