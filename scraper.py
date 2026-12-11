@@ -55,7 +55,7 @@ async def fetch_latest_albums(page: int = 1):
 
 
 async def fetch_album_details(album_url: str):
-    """Fetch video URL and images from album page."""
+    """Fetch video URL and/or images from album page."""
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
     async with httpx.AsyncClient(follow_redirects=True, timeout=API_TIMEOUT) as client:
@@ -80,27 +80,35 @@ async def fetch_album_details(album_url: str):
         else:
             # Fallback search for .mp4 link
             for a in soup.find_all('a', href=True):
-                if a.has_attr('href') and '.mp4' in a['href']:
-                    video_url = a['href']
-                    break
+                href_val = a['href']
+                href_lower = href_val.lower()
+                if '.mp4' in href_lower or 'video' in href_lower:
+                    if href_val.startswith('http'):
+                        video_url = href_val
+                        break
 
-        # Find thumbnail/still images
+        # Find thumbnail/still/gallery images
         images = []
         for img in soup.find_all('img', src=True):
             src = img['src']
-            if 'cdn.mmsvibex.fit' in src:
-                images.append(src)
+            if src.startswith('http') and ('cdn.' in src or 'mmsvibex' in src or 'uploads' in src or 'photo' in src):
+                if src not in images and not src.endswith('.svg') and not src.endswith('.ico'):
+                    images.append(src)
+
+        # Determine media type
+        media_type = "video" if video_url else ("photo" if images else "unknown")
 
         result = {
             "url": album_url,
+            "media_type": media_type,
             "video_url": video_url,
-            "images": images[:5],  # limit preview images
+            "images": images[:10],  # limit preview images up to 10
         }
 
         log_event(
             events_logger,
             action="fetch_album_details",
-            status="success" if video_url else "no_video",
-            details={"url": album_url, "has_video": bool(video_url), "images_count": len(images)},
+            status="success" if (video_url or images) else "no_media",
+            details={"url": album_url, "media_type": media_type, "has_video": bool(video_url), "images_count": len(images)},
         )
         return result

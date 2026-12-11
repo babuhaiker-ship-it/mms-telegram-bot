@@ -1,12 +1,16 @@
 import sys
+import os
 import uuid
-from aiogram import Bot, Dispatcher, F, Router
-from aiogram.filters import Command
-from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton
-from aiogram.fsm.storage.memory import MemoryStorage
+from pathlib import Path
+from hydrogram import Client, filters, idle
+from hydrogram.types import (
+    Message, CallbackQuery, InlineKeyboardMarkup, InlineKeyboardButton,
+    InputMediaPhoto
+)
+import httpx
 
 from config import (
-    BOT_TOKEN, ADMIN_IDS, CHANNEL_ID, BASE_URL,
+    BOT_TOKEN, API_ID, API_HASH, ADMIN_IDS, CHANNEL_ID, BASE_URL,
     QUEUE_MAX_CONCURRENCY, ANTIFLOOD_RATE, ANTIFLOOD_BURST, ANTIFLOOD_DUPLICATE_WINDOW,
     POLLER_ENABLED, POLLER_INTERVAL_MINUTES, POLLER_MAX_PAGES, POLLER_AUTO_CACHE,
     LOG_LEVEL, LOG_DIR,
@@ -28,7 +32,12 @@ main_logger, events_logger = setup_logging(
     log_level=LOG_LEVEL,
 )
 
-router = Router()
+app = Client(
+    "mms_bot",
+    api_id=API_ID,
+    api_hash=API_HASH,
+    bot_token=BOT_TOKEN
+)
 
 
 def is_admin(user_id: int) -> bool:
@@ -43,26 +52,127 @@ def generate_request_id() -> str:
     return str(uuid.uuid4())[:8]
 
 
-async def check_antiflood(callback_or_message, action: str) -> bool:
+async def check_antiflood(client: Client, callback_or_message, action: str) -> bool:
     """Check anti-flood middleware. Returns True if allowed, False if blocked."""
     user_id = callback_or_message.from_user.id
     antiflood = get_antiflood()
     allowed, wait, is_duplicate = antiflood.check(user_id, action)
 
     if is_duplicate:
-        await callback_or_message.answer("⏳ Please wait before repeating this action.", show_alert=True)
+        if isinstance(callback_or_message, CallbackQuery):
+            await callback_or_message.answer("⏳ Please wait before repeating this action.", show_alert=True)
+        else:
+            await callback_or_message.reply("⏳ Please wait before repeating this action.")
         log_event(events_logger, action=action, status="duplicate_blocked", user_id=user_id)
         return False
 
     if not allowed:
-        await callback_or_message.answer(f"⏱ Rate limited. Wait {wait:.1f}s.", show_alert=True)
+        msg = f"⏱ Rate limited. Wait {wait:.1f}s."
+        if isinstance(callback_or_message, CallbackQuery):
+            await callback_or_message.answer(msg, show_alert=True)
+        else:
+            await callback_or_message.reply(msg)
         log_event(events_logger, action=action, status="rate_limited", user_id=user_id, details={"wait_seconds": wait})
         return False
 
     return True
 
 
-async def show_album_page(message_or_callback, page: int, index: int = 0, is_edit: bool = False):
+async def publish_media_to_channel(client: Client, chat_id: str, title: str, details: dict, url: str) -> str:
+    """
+    Robustly publish video or photo gallery to Telegram channel via Hydrogram (supports up to 2GB files).
+    Returns the telegram file_id on success.
+    """
+    media_type = details.get('media_type', 'video')
+    video_url = details.get('video_url')
+    images = details.get('images', [])
+
+    sent_msg = None
+    file_id = None
+
+    if media_type == 'video' and video_url:
+        scratch_dir = Path(os.environ.get("TMPDIR", "/home/demo/.hermes/cache/scratch"))
+        scratch_dir.mkdir(parents=True, exist_ok=True)
+        local_file = scratch_dir / f"mms_video_{uuid.uuid4().hex[:8]}.mp4"
+
+        try:
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as http_client:
+                async with http_client.stream("GET", video_url, headers=headers) as response:
+                    if response.status_code != 200:
+                        raise Exception(f"Failed to download video: HTTP {response.status_code}")
+                    with open(local_file, "wb") as f:
+                        async for chunk in response.aiter_bytes(chunk_size=8192):
+                            f.write(chunk)
+
+            try:
+                sent_msg = await client.send_video(
+                    chat_id=chat_id,
+                    video=str(local_file),
+                    caption=title,
+                    supports_streaming=True
+                )
+                if sent_msg and sent_msg.video:
+                    file_id = sent_msg.video.file_id
+            except Exception as e:
+                main_logger.warning(f"send_video failed ({e}), falling back to send_document")
+                sent_msg = await client.send_document(
+                    chat_id=chat_id,
+                    document=str(local_file),
+                    caption=title
+                )
+                if sent_msg and sent_msg.document:
+                    file_id = sent_msg.document.file_id
+        finally:
+            if local_file.exists():
+                try:
+                    local_file.unlink()
+                except Exception:
+                    pass
+
+    elif images:
+        if len(images) == 1:
+            sent_msg = await client.send_photo(
+                chat_id=chat_id,
+                photo=images[0],
+                caption=title
+            )
+            if sent_msg and sent_msg.photo:
+                file_id = sent_msg.photo.file_id
+        else:
+            media_group = [
+                InputMediaPhoto(media=img, caption=title if i == 0 else "")
+                for i, img in enumerate(images[:10])
+            ]
+            sent_msgs = await client.send_media_group(
+                chat_id=chat_id,
+                media=media_group
+            )
+            if sent_msgs and sent_msgs[0].photo:
+                file_id = sent_msgs[0].photo.file_id
+
+    if not file_id and not sent_msg:
+        raise Exception("Could not extract video or images from URL")
+
+    return file_id
+
+
+async def forward_cached_media(client: Client, chat_id: str, file_id: str, title: str):
+    """Forward cached media file_id with fallback across video, document, and photo methods."""
+    try:
+        await client.send_video(chat_id=chat_id, video=file_id, caption=title)
+        return
+    except Exception:
+        pass
+    try:
+        await client.send_document(chat_id=chat_id, document=file_id, caption=title)
+        return
+    except Exception:
+        pass
+    await client.send_photo(chat_id=chat_id, photo=file_id, caption=title)
+
+
+async def show_album_page(client: Client, message_or_callback, page: int, index: int = 0, is_edit: bool = False):
     request_id = generate_request_id()
     user_id = message_or_callback.from_user.id
 
@@ -71,9 +181,9 @@ async def show_album_page(message_or_callback, page: int, index: int = 0, is_edi
         if not albums:
             text = "No albums found on this page."
             if is_edit:
-                await message_or_callback.message.edit_text(text)
+                await message_or_callback.edit_text(text)
             else:
-                await message_or_callback.answer(text)
+                await message_or_callback.reply(text)
             return
 
         if index >= len(albums):
@@ -94,34 +204,31 @@ async def show_album_page(message_or_callback, page: int, index: int = 0, is_edi
 
         keyboard_buttons = []
 
-        # Action row
         if existing and existing.get('telegram_file_id'):
-            keyboard_buttons.append([InlineKeyboardButton(text="📤 Send to Channel (Cached)", callback_data=f"send_{page}_{index}")])
+            keyboard_buttons.append([InlineKeyboardButton("📤 Send to Channel (Cached)", callback_data=f"send_{page}_{index}")])
         else:
-            keyboard_buttons.append([InlineKeyboardButton(text="📥 Scrape & Publish", callback_data=f"scrape_{page}_{index}")])
+            keyboard_buttons.append([InlineKeyboardButton("📥 Scrape & Publish", callback_data=f"scrape_{page}_{index}")])
 
-        # Navigation row
         nav_row = []
         if index > 0:
-            nav_row.append(InlineKeyboardButton(text="⬅️ Prev", callback_data=f"page_{page}_{index-1}"))
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"page_{page}_{index-1}"))
         if index < len(albums) - 1:
-            nav_row.append(InlineKeyboardButton(text="Next ➡️", callback_data=f"page_{page}_{index+1}"))
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"page_{page}_{index+1}"))
         if nav_row:
             keyboard_buttons.append(nav_row)
 
-        # Page jumping row
         keyboard_buttons.append([
-            InlineKeyboardButton(text="🔄 Page -1", callback_data=f"page_{max(1, page-1)}_0"),
-            InlineKeyboardButton(text=f"Page {page}", callback_data="noop"),
-            InlineKeyboardButton(text="Page +1 🔄", callback_data=f"page_{page+1}_0")
+            InlineKeyboardButton("🔄 Page -1", callback_data=f"page_{max(1, page-1)}_0"),
+            InlineKeyboardButton(f"Page {page}", callback_data="noop"),
+            InlineKeyboardButton("Page +1 🔄", callback_data=f"page_{page+1}_0")
         ])
 
-        keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
+        keyboard = InlineKeyboardMarkup(keyboard_buttons)
 
         if is_edit:
-            await message_or_callback.message.edit_text(text, reply_markup=keyboard, parse_mode="HTML", disable_web_page_preview=True)
+            await message_or_callback.edit_text(text, reply_markup=keyboard, disable_web_page_preview=True)
         else:
-            await message_or_callback.answer(text, reply_markup=keyboard, parse_mode="HTML", disable_web_page_preview=True)
+            await message_or_callback.reply(text, reply_markup=keyboard, disable_web_page_preview=True)
 
         log_event(events_logger, action="show_album_page", status="success", user_id=user_id, request_id=request_id,
                   details={"page": page, "index": index, "album_url": item['url']})
@@ -129,13 +236,13 @@ async def show_album_page(message_or_callback, page: int, index: int = 0, is_edi
 
 # ==================== COMMANDS ====================
 
-@router.message(Command("start"))
-async def cmd_start(message: Message):
+@app.on_message(filters.command("start") & filters.private)
+async def cmd_start(client: Client, message: Message):
     if not is_admin(message.from_user.id):
-        await message.answer("Unauthorized.")
+        await message.reply("Unauthorized.")
         return
-    await message.answer(
-        "🤖 <b>MMS Scraper Admin Panel</b>\n\n"
+    await message.reply(
+        "🤖 <b>MMS Scraper Admin Panel (Hydrogram)</b>\n\n"
         "<b>Commands:</b>\n"
         "/fetch - Browse latest albums with interactive pagination\n"
         "/fetchold [page] - Browse older pages\n"
@@ -143,35 +250,34 @@ async def cmd_start(message: Message):
         "/search [query] - Search saved albums (interactive)\n"
         "/stats - Show detailed statistics\n"
         "/settings - Configure bot settings\n"
-        "/poll - Trigger manual background poll\n",
-        parse_mode="HTML"
+        "/poll - Trigger manual background poll\n"
     )
 
 
-@router.message(Command("fetch"))
-async def cmd_fetch(message: Message):
+@app.on_message(filters.command("fetch") & filters.private)
+async def cmd_fetch(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
-    await show_album_page(message, page=1, index=0, is_edit=False)
+    await show_album_page(client, message, page=1, index=0, is_edit=False)
 
 
-@router.message(Command("fetchold"))
-async def cmd_fetchold(message: Message):
+@app.on_message(filters.command("fetchold") & filters.private)
+async def cmd_fetchold(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
     parts = message.text.split()
     page = 2
     if len(parts) > 1 and parts[1].isdigit():
         page = int(parts[1])
-    await show_album_page(message, page=page, index=0, is_edit=False)
+    await show_album_page(client, message, page=page, index=0, is_edit=False)
 
 
-@router.message(Command("stats"))
-async def cmd_stats(message: Message):
+@app.on_message(filters.command("stats") & filters.private)
+async def cmd_stats(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
 
-    if not await check_antiflood(message, "stats"):
+    if not await check_antiflood(client, message, "stats"):
         return
 
     stats_manager = get_stats_manager()
@@ -216,12 +322,12 @@ async def cmd_stats(message: Message):
         for t in queue['active_tasks'][:5]:
             text += f"  • {t['name']} ({t['status']}) - {t['duration_ms']:.0f}ms\n"
 
-    await message.answer(text, parse_mode="HTML")
+    await message.reply(text)
     log_event(events_logger, action="stats", status="success", user_id=message.from_user.id)
 
 
-@router.message(Command("settings"))
-async def cmd_settings(message: Message):
+@app.on_message(filters.command("settings") & filters.private)
+async def cmd_settings(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
 
@@ -248,48 +354,18 @@ async def cmd_settings(message: Message):
         f"  /poll_config [interval] [pages] [auto_cache:true|false] [enabled:true|false]"
     )
 
-    keyboard = InlineKeyboardMarkup(inline_keyboard=[
-        [InlineKeyboardButton(text="🔄 Toggle Poller", callback_data="settings_toggle_poller")],
-        [InlineKeyboardButton(text="⏱ Set Interval", callback_data="settings_set_interval")],
-        [InlineKeyboardButton(text="📄 Set Max Pages", callback_data="settings_set_pages")],
-        [InlineKeyboardButton(text="💾 Toggle Auto-Cache", callback_data="settings_toggle_autocache")],
+    keyboard = InlineKeyboardMarkup([
+        [InlineKeyboardButton("🔄 Toggle Poller", callback_data="settings_toggle_poller")],
+        [InlineKeyboardButton("⏱ Set Interval", callback_data="settings_set_interval")],
+        [InlineKeyboardButton("📄 Set Max Pages", callback_data="settings_set_pages")],
+        [InlineKeyboardButton("💾 Toggle Auto-Cache", callback_data="settings_toggle_autocache")],
     ])
 
-    await message.answer(text, parse_mode="HTML", reply_markup=keyboard)
+    await message.reply(text, reply_markup=keyboard)
 
 
-@router.callback_query(F.data == "settings_toggle_poller")
-async def cb_toggle_poller(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Unauthorized", show_alert=True)
-        return
-
-    poller = get_poller()
-    new_enabled = not poller.enabled
-    poller.configure(enabled=new_enabled)
-
-    status = "enabled" if new_enabled else "disabled"
-    await callback.answer(f"Poller {status}")
-    await cmd_settings(callback.message)
-
-
-@router.callback_query(F.data == "settings_toggle_autocache")
-async def cb_toggle_autocache(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Unauthorized", show_alert=True)
-        return
-
-    poller = get_poller()
-    new_autocache = not poller.auto_cache
-    poller.configure(auto_cache=new_autocache)
-
-    status = "enabled" if new_autocache else "disabled"
-    await callback.answer(f"Auto-cache {status}")
-    await cmd_settings(callback.message)
-
-
-@router.message(Command("poll_config"))
-async def cmd_poll_config(message: Message):
+@app.on_message(filters.command("poll_config") & filters.private)
+async def cmd_poll_config(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
 
@@ -308,27 +384,27 @@ async def cmd_poll_config(message: Message):
             enabled = part.split(":")[1].lower() == "true"
 
     poller.configure(interval_minutes=interval, max_pages=pages, auto_cache=auto_cache, enabled=enabled)
-    await message.answer(f"Poller configured: interval={interval}min, pages={pages}, auto_cache={auto_cache}, enabled={enabled}")
+    await message.reply(f"Poller configured: interval={interval}min, pages={pages}, auto_cache={auto_cache}, enabled={enabled}")
 
 
-@router.message(Command("poll"))
-async def cmd_poll(message: Message):
+@app.on_message(filters.command("poll") & filters.private)
+async def cmd_poll(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
 
-    if not await check_antiflood(message, "poll"):
+    if not await check_antiflood(client, message, "poll"):
         return
 
     poller = get_poller()
     if not poller.enabled:
-        await message.answer("Poller is disabled. Enable it in /settings first.")
+        await message.reply("Poller is disabled. Enable it in /settings first.")
         return
 
-    await message.answer("🔄 Triggering manual poll...")
+    await message.reply("🔄 Triggering manual poll...")
     result = await poller.trigger_manual_run()
 
     if "error" in result:
-        await message.answer(f"❌ {result['error']}")
+        await message.reply(f"❌ {result['error']}")
         return
 
     text = f"✅ Poll completed: found {result['new_albums']} new albums"
@@ -336,129 +412,22 @@ async def cmd_poll(message: Message):
         text += "\n\nNew albums:\n"
         for a in result['albums'][:10]:
             text += f"• {a['title']}\n"
-    await message.answer(text)
-
-
-# ==================== NAVIGATION CALLBACKS ====================
-
-@router.callback_query(F.data.startswith("page_"))
-async def cb_navigate(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Unauthorized", show_alert=True)
-        return
-
-    if callback.data == "page_noop" or callback.data.endswith("_noop"):
-        await callback.answer()
-        return
-
-    parts = callback.data.split("_")
-    if len(parts) == 3:
-        _, page_str, index_str = parts
-        page = int(page_str)
-        index = int(index_str)
-        await show_album_page(callback, page=page, index=index, is_edit=True)
-    await callback.answer()
-
-
-# ==================== ACTION CALLBACKS (SCRAPE/SEND) ====================
-
-@router.callback_query(F.data.startswith("scrape_") | F.data.startswith("send_"))
-async def cb_action(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Unauthorized", show_alert=True)
-        return
-
-    if not await check_antiflood(callback, callback.data.split("_")[0]):
-        return
-
-    parts = callback.data.split("_")
-    action = parts[0]
-    page = int(parts[1])
-    index = int(parts[2])
-
-    request_id = generate_request_id()
-    user_id = callback.from_user.id
-
-    with LogContext(main_logger, request_id=request_id, user_id=user_id, action=action):
-        albums = await fetch_latest_albums(page=page)
-        if not albums or index >= len(albums):
-            await callback.answer("Album not found.", show_alert=True)
-            return
-
-        item = albums[index]
-        url = item['url']
-        existing = await get_album_by_url(url)
-
-        if action == "send" and existing and existing.get('telegram_file_id'):
-            await callback.answer("Forwarding from MongoDB cache...")
-            await callback.bot.send_video(chat_id=CHANNEL_ID, video=existing['telegram_file_id'], caption=item['title'])
-            await callback.message.answer(f"✅ Successfully sent cached album to {CHANNEL_ID}")
-
-            stats_manager = get_stats_manager()
-            stats_manager.record_publish(success=True, from_cache=True)
-
-            log_event(events_logger, action="send_cached", status="success", user_id=user_id, request_id=request_id,
-                      details={"url": url, "title": item['title']})
-            return
-
-        # Scrape & Publish - queue as background task
-        await callback.answer("Queued for scraping...")
-
-        async def scrape_and_publish():
-            details = await fetch_album_details(url)
-            if not details or not details['video_url']:
-                raise Exception("Failed to extract video URL from page")
-
-            album_data = {
-                "title": item['title'],
-                "url": url,
-                "video_url": details['video_url'],
-                "images": details['images'],
-                "telegram_file_id": None,
-                "status": "pending",
-            }
-            await save_album(album_data)
-
-            # Send to Telegram Channel to cache file_id
-            sent_msg = await callback.bot.send_video(chat_id=CHANNEL_ID, video=details['video_url'], caption=item['title'])
-            if sent_msg.video:
-                file_id = sent_msg.video.file_id
-                await update_telegram_file_id(url, file_id)
-                return {"success": True, "file_id": file_id}
-            else:
-                raise Exception("Published video but failed to capture file_id")
-
-        queue = get_queue()
-        task = await queue.enqueue(
-            name=f"scrape_publish_{url}",
-            coro_factory=scrape_and_publish,
-            priority=5,
-            user_id=user_id,
-            metadata={"url": url, "title": item['title'], "page": page, "index": index},
-        )
-
-        await callback.message.answer(
-            f"✅ Scraping queued (task: {task.id}).\n"
-            f"Check /stats for progress."
-        )
-
-        log_event(events_logger, action="scrape_queued", status="queued", user_id=user_id, request_id=request_id,
-                  details={"task_id": task.id, "url": url, "title": item['title']})
+    await message.reply(text)
 
 
 # ==================== ADD COMMAND ====================
 
-@router.message(Command("add"))
-async def cmd_add(message: Message):
+@app.on_message(filters.command("add") & filters.private)
+async def cmd_add(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
 
-    if not await check_antiflood(message, "add"):
+    if not await check_antiflood(client, message, "add"):
         return
 
     parts = message.text.split(maxsplit=1)
     if len(parts) < 2:
-        await message.answer("Usage: /add <url>")
+        await message.reply("Usage: /add <url>")
         return
     url = parts[1].strip()
 
@@ -468,8 +437,8 @@ async def cmd_add(message: Message):
     with LogContext(main_logger, request_id=request_id, user_id=user_id, action="add"):
         existing = await get_album_by_url(url)
         if existing and existing.get('telegram_file_id'):
-            await message.answer("Found in MongoDB cache! Forwarding to channel...")
-            await message.bot.send_video(chat_id=CHANNEL_ID, video=existing['telegram_file_id'], caption=existing.get('title', url))
+            await message.reply("Found in MongoDB cache! Forwarding to channel...")
+            await forward_cached_media(client, CHANNEL_ID, existing['telegram_file_id'], existing.get('title', url))
 
             stats_manager = get_stats_manager()
             stats_manager.record_publish(success=True, from_cache=True)
@@ -478,31 +447,31 @@ async def cmd_add(message: Message):
                       details={"url": url})
             return
 
-        await message.answer("Queued for scraping...")
+        await message.reply("Queued for scraping...")
 
         async def scrape_and_publish():
             details = await fetch_album_details(url)
-            if not details or not details['video_url']:
-                raise Exception("Could not extract video from URL")
+            if not details or (not details.get('video_url') and not details.get('images')):
+                raise Exception("Could not extract video or images from URL")
 
-            title = url.split('/')[-2].replace('-', ' ').title()
+            title = url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album"
             album_data = {
                 "title": title,
                 "url": url,
-                "video_url": details['video_url'],
-                "images": details['images'],
+                "media_type": details.get('media_type', 'video'),
+                "video_url": details.get('video_url'),
+                "images": details.get('images', []),
                 "telegram_file_id": None,
                 "status": "pending",
             }
             await save_album(album_data)
 
-            sent_msg = await message.bot.send_video(chat_id=CHANNEL_ID, video=details['video_url'], caption=title)
-            if sent_msg.video:
-                file_id = sent_msg.video.file_id
+            file_id = await publish_media_to_channel(client, CHANNEL_ID, title, details, url)
+            if file_id:
                 await update_telegram_file_id(url, file_id)
                 return {"success": True, "file_id": file_id}
             else:
-                raise Exception("Published video but failed to capture file_id")
+                raise Exception("Published media but failed to capture file_id")
 
         queue = get_queue()
         task = await queue.enqueue(
@@ -513,7 +482,7 @@ async def cmd_add(message: Message):
             metadata={"url": url},
         )
 
-        await message.answer(f"✅ Scraping queued (task: {task.id}). Check /stats for progress.")
+        await message.reply(f"✅ Scraping queued (task: {task.id}). Check /stats for progress.")
 
         log_event(events_logger, action="add_queued", status="queued", user_id=user_id, request_id=request_id,
                   details={"task_id": task.id, "url": url})
@@ -521,12 +490,12 @@ async def cmd_add(message: Message):
 
 # ==================== ENHANCED SEARCH ====================
 
-@router.message(Command("search"))
-async def cmd_search(message: Message):
+@app.on_message(filters.command("search") & filters.private)
+async def cmd_search(client: Client, message: Message):
     if not is_admin(message.from_user.id):
         return
 
-    if not await check_antiflood(message, "search"):
+    if not await check_antiflood(client, message, "search"):
         return
 
     parts = message.text.split(maxsplit=1)
@@ -534,7 +503,6 @@ async def cmd_search(message: Message):
         await show_search_help(message)
         return
 
-    # Parse: /search [query] [status:cached|pending|all] [page:N]
     args = parts[1].split()
     query = ""
     status_filter = "all"
@@ -548,7 +516,7 @@ async def cmd_search(message: Message):
         else:
             query = arg if not query else f"{query} {arg}"
 
-    await show_search_results(message, query, status_filter, page)
+    await show_search_results(client, message, query, status_filter, page)
 
 
 async def show_search_help(message: Message):
@@ -560,10 +528,10 @@ async def show_search_help(message: Message):
         "• <code>/search abc status:cached</code> - Only cached\n"
         "• <code>/search abc status:pending page:2</code> - Pending, page 2"
     )
-    await message.answer(text, parse_mode="HTML")
+    await message.reply(text)
 
 
-async def show_search_results(message: Message, query: str, status_filter: str, page: int):
+async def show_search_results(client: Client, message: Message, query: str, status_filter: str, page: int):
     limit = 10
     offset = (page - 1) * limit
 
@@ -576,7 +544,7 @@ async def show_search_results(message: Message, query: str, status_filter: str, 
         total_pages = (total + limit - 1) // limit
 
         if not results:
-            await message.answer("No matching albums found in MongoDB cache.")
+            await message.reply("No matching albums found in MongoDB cache.")
             return
 
         text = f"🔍 <b>Search Results for '{query}' (page {page}/{total_pages}):</b>\n"
@@ -588,138 +556,216 @@ async def show_search_results(message: Message, query: str, status_filter: str, 
             cached = "✅ Cached" if r.get('telegram_file_id') else "🟡 Pending"
             text += f"{idx}. <b>{r['title']}</b> ({cached})\n<code>{r['url']}</code>\n\n"
 
-            # Action buttons for each result
             row = []
             if r.get('telegram_file_id'):
-                row.append(InlineKeyboardButton(text="📤 Send", callback_data=f"search_send_{r['url']}"))
+                row.append(InlineKeyboardButton("📤 Send", callback_data=f"search_send_{r['url']}"))
             else:
-                row.append(InlineKeyboardButton(text="📥 Scrape", callback_data=f"search_scrape_{r['url']}"))
+                row.append(InlineKeyboardButton("📥 Scrape", callback_data=f"search_scrape_{r['url']}"))
             keyboard_buttons.append(row)
 
-        # Pagination
         nav_row = []
         if page > 1:
-            nav_row.append(InlineKeyboardButton(text="⬅️ Prev", callback_data=f"search_page_{query}_{status_filter}_{page-1}"))
+            nav_row.append(InlineKeyboardButton("⬅️ Prev", callback_data=f"search_page_{query}_{status_filter}_{page-1}"))
         if page < total_pages:
-            nav_row.append(InlineKeyboardButton(text="Next ➡️", callback_data=f"search_page_{query}_{status_filter}_{page+1}"))
+            nav_row.append(InlineKeyboardButton("Next ➡️", callback_data=f"search_page_{query}_{status_filter}_{page+1}"))
         if nav_row:
             keyboard_buttons.append(nav_row)
 
-        # Filter buttons
         filter_row = [
-            InlineKeyboardButton(text="All", callback_data=f"search_filter_{query}_all_1"),
-            InlineKeyboardButton(text="Cached", callback_data=f"search_filter_{query}_cached_1"),
-            InlineKeyboardButton(text="Pending", callback_data=f"search_filter_{query}_pending_1"),
+            InlineKeyboardButton("All", callback_data=f"search_filter_{query}_all_1"),
+            InlineKeyboardButton("Cached", callback_data=f"search_filter_{query}_cached_1"),
+            InlineKeyboardButton("Pending", callback_data=f"search_filter_{query}_pending_1"),
         ]
         keyboard_buttons.append(filter_row)
 
-        keyboard = InlineKeyboardMarkup(inline_keyboard=keyboard_buttons)
-        await message.answer(text, parse_mode="HTML", reply_markup=keyboard, disable_web_page_preview=True)
+        keyboard = InlineKeyboardMarkup(keyboard_buttons)
+        await message.reply(text, reply_markup=keyboard, disable_web_page_preview=True)
 
         log_event(events_logger, action="search", status="success", user_id=user_id, request_id=request_id,
                   details={"query": query, "filter": status_filter, "page": page, "results": len(results), "total": total})
 
 
-@router.callback_query(F.data.startswith("search_page_"))
-async def cb_search_page(callback: CallbackQuery):
+# ==================== CALLBACK QUERY HANDLER ====================
+
+@app.on_callback_query()
+async def cb_handler(client: Client, callback: CallbackQuery):
     if not is_admin(callback.from_user.id):
         await callback.answer("Unauthorized", show_alert=True)
         return
 
-    # Format: search_page_{query}_{status}_{page}
-    parts = callback.data.split("_", 4)
-    if len(parts) < 5:
-        await callback.answer("Invalid callback", show_alert=True)
+    data = callback.data
+
+    if data == "noop" or data.endswith("_noop"):
+        await callback.answer()
         return
 
-    _, _, query, status_filter, page_str = parts
-    page = int(page_str)
-
-    await show_search_results(callback.message, query, status_filter, page)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("search_filter_"))
-async def cb_search_filter(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Unauthorized", show_alert=True)
+    if data == "settings_toggle_poller":
+        poller = get_poller()
+        new_enabled = not poller.enabled
+        poller.configure(enabled=new_enabled)
+        status = "enabled" if new_enabled else "disabled"
+        await callback.answer(f"Poller {status}")
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
         return
 
-    # Format: search_filter_{query}_{status}_{page}
-    parts = callback.data.split("_", 4)
-    if len(parts) < 5:
-        await callback.answer("Invalid callback", show_alert=True)
+    if data == "settings_toggle_autocache":
+        poller = get_poller()
+        new_autocache = not poller.auto_cache
+        poller.configure(auto_cache=new_autocache)
+        status = "enabled" if new_autocache else "disabled"
+        await callback.answer(f"Auto-cache {status}")
+        try:
+            await callback.message.delete()
+        except Exception:
+            pass
         return
 
-    _, _, query, status_filter, page_str = parts
-    page = int(page_str)
-
-    await show_search_results(callback.message, query, status_filter, page)
-    await callback.answer()
-
-
-@router.callback_query(F.data.startswith("search_send_") | F.data.startswith("search_scrape_"))
-async def cb_search_action(callback: CallbackQuery):
-    if not is_admin(callback.from_user.id):
-        await callback.answer("Unauthorized", show_alert=True)
+    if data.startswith("page_"):
+        parts = data.split("_")
+        if len(parts) == 3:
+            _, page_str, index_str = parts
+            await show_album_page(client, callback.message, page=int(page_str), index=int(index_str), is_edit=True)
+        await callback.answer()
         return
 
-    parts = callback.data.split("_", 2)
-    action = parts[1]
-    url = parts[2]
+    if data.startswith("scrape_") or data.startswith("send_"):
+        parts = data.split("_")
+        action = parts[0]
+        page = int(parts[1])
+        index = int(parts[2])
 
-    request_id = generate_request_id()
-    user_id = callback.from_user.id
-
-    with LogContext(main_logger, request_id=request_id, user_id=user_id, action=f"search_{action}"):
-        existing = await get_album_by_url(url)
-
-        if action == "send" and existing and existing.get('telegram_file_id'):
-            await callback.answer("Forwarding from cache...")
-            await callback.bot.send_video(chat_id=CHANNEL_ID, video=existing['telegram_file_id'], caption=existing.get('title', url))
-            await callback.message.answer(f"✅ Sent to {CHANNEL_ID}")
-
-            stats_manager = get_stats_manager()
-            stats_manager.record_publish(success=True, from_cache=True)
+        if not await check_antiflood(client, callback, action):
             return
 
-        # Scrape
-        await callback.answer("Queued for scraping...")
+        request_id = generate_request_id()
+        user_id = callback.from_user.id
 
-        async def scrape_and_publish():
-            details = await fetch_album_details(url)
-            if not details or not details['video_url']:
-                raise Exception("Failed to extract video URL")
+        with LogContext(main_logger, request_id=request_id, user_id=user_id, action=action):
+            albums = await fetch_latest_albums(page=page)
+            if not albums or index >= len(albums):
+                await callback.answer("Album not found.", show_alert=True)
+                return
 
-            title = existing.get('title') if existing else url.split('/')[-2].replace('-', ' ').title()
-            album_data = {
-                "title": title,
-                "url": url,
-                "video_url": details['video_url'],
-                "images": details['images'],
-                "telegram_file_id": None,
-                "status": "pending",
-            }
-            await save_album(album_data)
+            item = albums[index]
+            url = item['url']
+            existing = await get_album_by_url(url)
 
-            sent_msg = await callback.bot.send_video(chat_id=CHANNEL_ID, video=details['video_url'], caption=title)
-            if sent_msg.video:
-                file_id = sent_msg.video.file_id
-                await update_telegram_file_id(url, file_id)
-                return {"success": True, "file_id": file_id}
-            else:
-                raise Exception("Failed to capture file_id")
+            if action == "send" and existing and existing.get('telegram_file_id'):
+                await callback.answer("Forwarding from MongoDB cache...")
+                await forward_cached_media(client, CHANNEL_ID, existing['telegram_file_id'], item['title'])
+                await callback.message.reply(f"✅ Successfully sent cached album to {CHANNEL_ID}")
 
-        queue = get_queue()
-        task = await queue.enqueue(
-            name=f"search_scrape_{url}",
-            coro_factory=scrape_and_publish,
-            priority=5,
-            user_id=user_id,
-            metadata={"url": url},
-        )
+                stats_manager = get_stats_manager()
+                stats_manager.record_publish(success=True, from_cache=True)
+                return
 
-        await callback.message.answer(f"✅ Scraping queued (task: {task.id})")
+            await callback.answer("Queued for scraping...")
+
+            async def scrape_and_publish():
+                details = await fetch_album_details(url)
+                if not details or (not details.get('video_url') and not details.get('images')):
+                    raise Exception("Could not extract video or images from URL")
+
+                album_data = {
+                    "title": item['title'],
+                    "url": url,
+                    "media_type": details.get('media_type', 'video'),
+                    "video_url": details.get('video_url'),
+                    "images": details.get('images', []),
+                    "telegram_file_id": None,
+                    "status": "pending",
+                }
+                await save_album(album_data)
+
+                file_id = await publish_media_to_channel(client, CHANNEL_ID, item['title'], details, url)
+                if file_id:
+                    await update_telegram_file_id(url, file_id)
+                    return {"success": True, "file_id": file_id}
+                else:
+                    raise Exception("Published media but failed to capture file_id")
+
+            queue = get_queue()
+            task = await queue.enqueue(
+                name=f"scrape_publish_{url}",
+                coro_factory=scrape_and_publish,
+                priority=5,
+                user_id=user_id,
+                metadata={"url": url, "title": item['title'], "page": page, "index": index},
+            )
+
+            await callback.message.reply(f"✅ Scraping queued (task: {task.id}). Check /stats for progress.")
+        return
+
+    if data.startswith("search_page_") or data.startswith("search_filter_"):
+        parts = data.split("_", 4)
+        if len(parts) >= 5:
+            _, _, query, status_filter, page_str = parts
+            await show_search_results(client, callback.message, query, status_filter, int(page_str))
+        await callback.answer()
+        return
+
+    if data.startswith("search_send_") or data.startswith("search_scrape_"):
+        parts = data.split("_", 2)
+        action = parts[1]
+        url = parts[2]
+
+        request_id = generate_request_id()
+        user_id = callback.from_user.id
+
+        with LogContext(main_logger, request_id=request_id, user_id=user_id, action=f"search_{action}"):
+            existing = await get_album_by_url(url)
+
+            if action == "send" and existing and existing.get('telegram_file_id'):
+                await callback.answer("Forwarding from cache...")
+                await forward_cached_media(client, CHANNEL_ID, existing['telegram_file_id'], existing.get('title', url))
+                await callback.message.reply(f"✅ Sent to {CHANNEL_ID}")
+
+                stats_manager = get_stats_manager()
+                stats_manager.record_publish(success=True, from_cache=True)
+                return
+
+            await callback.answer("Queued for scraping...")
+
+            async def scrape_and_publish():
+                details = await fetch_album_details(url)
+                if not details or (not details.get('video_url') and not details.get('images')):
+                    raise Exception("Could not extract video or images from URL")
+
+                title = existing.get('title') if (existing and existing.get('title')) else (url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album")
+                album_data = {
+                    "title": title,
+                    "url": url,
+                    "media_type": details.get('media_type', 'video'),
+                    "video_url": details.get('video_url'),
+                    "images": details.get('images', []),
+                    "telegram_file_id": None,
+                    "status": "pending",
+                }
+                await save_album(album_data)
+
+                file_id = await publish_media_to_channel(client, CHANNEL_ID, title, details, url)
+                if file_id:
+                    await update_telegram_file_id(url, file_id)
+                    return {"success": True, "file_id": file_id}
+                else:
+                    raise Exception("Failed to capture file_id")
+
+            queue = get_queue()
+            task = await queue.enqueue(
+                name=f"search_scrape_{url}",
+                coro_factory=scrape_and_publish,
+                priority=5,
+                user_id=user_id,
+                metadata={"url": url},
+            )
+
+            await callback.message.reply(f"✅ Scraping queued (task: {task.id})")
+        return
+
+    await callback.answer()
 
 
 # ==================== MAIN ====================
@@ -729,10 +775,8 @@ async def main():
         main_logger.error("Please configure BOT_TOKEN in .env")
         return
 
-    # Initialize logging
-    main_logger.info("Starting MMS Scraper Bot...")
+    main_logger.info("Starting MMS Scraper Bot (Hydrogram)...")
 
-    # Initialize components
     await init_queue(max_concurrency=QUEUE_MAX_CONCURRENCY)
     await init_antiflood(
         default_rate=ANTIFLOOD_RATE,
@@ -746,19 +790,16 @@ async def main():
         enabled=POLLER_ENABLED,
     )
 
-    bot = Bot(token=BOT_TOKEN)
-    dp = Dispatcher(storage=MemoryStorage())
-    dp.include_router(router)
-
-    # Startup
-    main_logger.info("Bot started successfully")
+    main_logger.info("Bot started successfully (Hydrogram)")
 
     try:
-        await dp.start_polling(bot)
+        await app.start()
+        main_logger.info("Hydrogram client started, idling...")
+        await idle()
     finally:
+        await app.stop()
         await shutdown_queue()
         await shutdown_poller()
-        await bot.session.close()
         main_logger.info("Bot stopped")
 
 
