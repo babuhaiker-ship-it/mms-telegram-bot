@@ -205,7 +205,14 @@ async def show_album_page(event, page: int, index: int = 0, is_edit: bool = Fals
         existing = await get_album_by_url(url)
         db_status = "Cached in DB ✅" if (existing and existing.get('telegram_file_id')) else ("In DB (Pending) 🟡" if existing else "Not Scraped 🆕")
 
+        stats_mgr = get_stats_manager()
+        full_stats = await stats_mgr.get_full_stats()
+        rt = full_stats["runtime"]
+        db_info = full_stats["database"]
+        status_bar = f"📊 <code>DB: {db_info['total_albums']} ({db_info['cache_ratio']}% cached) | Uptime: {rt['uptime']}</code>\n"
+
         text = (
+            f"{status_bar}\n"
             f"<b>Album {index + 1} of {len(albums)} (Page {page})</b>\n\n"
             f"<b>Title:</b> {item['title']}\n"
             f"<b>Status:</b> {db_status}\n"
@@ -399,7 +406,14 @@ async def cmd_add(event):
         has_video = bool(details.get('video_url'))
         num_images = len(details.get('images', []))
 
+        stats_mgr = get_stats_manager()
+        full_stats = await stats_mgr.get_full_stats()
+        rt = full_stats["runtime"]
+        db_info = full_stats["database"]
+        status_bar = f"📊 <code>DB: {db_info['total_albums']} | Uptime: {rt['uptime']}</code>\n"
+
         text = (
+            f"{status_bar}\n"
             f"✅ <b>Media Detected Successfully!</b>\n\n"
             f"<b>Title:</b> {title}\n"
             f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
