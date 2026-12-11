@@ -802,8 +802,13 @@ async def main():
         await app.start()
         main_logger.info("Hydrogram client started, idling...")
         await idle()
+    except Exception as e:
+        main_logger.error(f"Runtime error: {e}")
     finally:
-        await app.stop()
+        try:
+            await app.stop()
+        except Exception:
+            pass
         await shutdown_queue()
         await shutdown_poller()
         main_logger.info("Bot stopped")
