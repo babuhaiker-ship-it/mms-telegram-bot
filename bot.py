@@ -445,7 +445,7 @@ async def cb_handler(event):
 
     # Handle preview publication selection (pub_all_, pub_vid_, pub_img_)
     if data.startswith("pub_all_") or data.startswith("pub_vid_") or data.startswith("pub_img_"):
-        prefix, url_hash = data.split("_", 2)
+        prefix, url_hash = data.rsplit("_", 1)
         mode_map = {"pub_all": "all", "pub_vid": "video", "pub_img": "images"}
         mode = mode_map.get(prefix, "all")
 
