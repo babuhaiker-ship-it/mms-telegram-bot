@@ -95,85 +95,104 @@ async def check_antiflood(event, action: str) -> bool:
 
 async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: str, details: dict, url: str, mode: str = "all") -> str:
     video_url = details.get('video_url')
+    videos = details.get('videos', [])
+    if not videos and video_url:
+        videos = [video_url]
     images = details.get('images', [])
 
-    sent_msg = None
-    file_id = None
+    file_ids = []
     scratch_dir = Path(os.environ.get("TMPDIR", "/home/demo/.hermes/cache/scratch"))
     scratch_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Publish Video if requested and available
-    if mode in ["all", "video"] and video_url:
-        local_file = scratch_dir / f"mms_video_{uuid.uuid4().hex[:8]}.mp4"
-        try:
-            is_erome = 'erome.com' in url.lower() or 'erome.com' in video_url.lower()
-            referer = "https://www.erome.com/" if is_erome else BASE_URL
-            headers = {
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-                "Referer": referer,
-                "Accept": "*/*",
-            }
-            async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as http_client:
-                async with http_client.stream("GET", video_url, headers=headers) as response:
-                    if response.status_code == 200:
-                        with open(local_file, "wb") as f:
-                            async for chunk in response.aiter_bytes(chunk_size=8192):
-                                f.write(chunk)
+    local_files = []
+    is_erome = 'erome.com' in url.lower()
+    referer = "https://www.erome.com/" if is_erome else BASE_URL
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+        "Referer": referer,
+        "Accept": "*/*",
+    }
 
-            if local_file.exists() and local_file.stat().st_size >= 10240:
-                with open(local_file, "rb") as f:
-                    header = f.read(100)
-                    if b'<!DOCTYPE' not in header and b'<html' not in header:
-                        sent_msg = await tel_client.send_file(
-                            chat_id,
-                            file=str(local_file),
-                            caption=title,
-                            supports_streaming=True
-                        )
-                        if sent_msg:
-                            file_id = getattr(sent_msg, 'id', None) or str(sent_msg)
-        except Exception as e:
-            main_logger.warning(f"Video publish failed: {e}")
-        finally:
-            if local_file.exists():
-                try:
-                    local_file.unlink()
-                except Exception:
-                    pass
+    # 1. Download requested videos (up to 10)
+    if mode in ["all", "video"] and videos:
+        for v_url in videos[:10]:
+            local_file = scratch_dir / f"mms_video_{uuid.uuid4().hex[:8]}.mp4"
+            try:
+                v_referer = "https://www.erome.com/" if 'erome.com' in v_url.lower() else referer
+                v_headers = {**headers, "Referer": v_referer}
+                async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as http_client:
+                    async with http_client.stream("GET", v_url, headers=v_headers) as response:
+                        if response.status_code == 200:
+                            with open(local_file, "wb") as f:
+                                async for chunk in response.aiter_bytes(chunk_size=8192):
+                                    f.write(chunk)
 
-    # 2. Publish Images if requested and available
+                if local_file.exists() and local_file.stat().st_size >= 10240:
+                    with open(local_file, "rb") as f:
+                        header = f.read(100)
+                        if b'<!DOCTYPE' not in header and b'<html' not in header:
+                            local_files.append(str(local_file))
+            except Exception as e:
+                main_logger.warning(f"Video download failed {v_url}: {e}")
+
+    # 2. Download requested images (up to 10)
     if mode in ["all", "images"] and images:
         for img_url in images[:10]:
             img_file = scratch_dir / f"mms_img_{uuid.uuid4().hex[:8]}.jpg"
             try:
-                is_erome = 'erome.com' in url.lower() or 'erome.com' in img_url.lower()
-                img_referer = "https://www.erome.com/" if is_erome else BASE_URL
-                headers = {"User-Agent": "Mozilla/5.0", "Referer": img_referer}
+                img_referer = "https://www.erome.com/" if ('erome.com' in url.lower() or 'erome.com' in img_url.lower()) else BASE_URL
+                img_headers = {"User-Agent": "Mozilla/5.0", "Referer": img_referer}
                 async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as http_client:
-                    img_resp = await http_client.get(img_url, headers=headers)
+                    img_resp = await http_client.get(img_url, headers=img_headers)
                     if img_resp.status_code == 200 and len(img_resp.content) > 1000:
                         with open(img_file, "wb") as f:
                             f.write(img_resp.content)
-                        sent_img = await tel_client.send_file(
-                            chat_id,
-                            file=str(img_file),
-                            caption=title if not file_id else ""
-                        )
-                        if sent_img and not file_id:
-                            file_id = getattr(sent_img, 'id', None) or str(sent_img)
+                        local_files.append(str(img_file))
             except Exception as e:
-                main_logger.warning(f"Failed to publish image {img_url}: {e}")
-            finally:
-                if img_file.exists():
-                    try:
-                        img_file.unlink()
-                    except Exception:
-                        pass
+                main_logger.warning(f"Image download failed {img_url}: {e}")
 
-    if not file_id and not sent_msg:
-        raise Exception("Could not download or publish valid video or images from URL")
+    if not local_files:
+        raise Exception("Could not download valid media files from URL")
 
-    return str(file_id or "uploaded")
+    # 3. Send media in groups of up to 10 (Telegram album limit)
+    for i in range(0, len(local_files), 10):
+        chunk = local_files[i:i+10]
+        caption = title if i == 0 else ""
+        try:
+            if len(chunk) > 1:
+                sent_msg = await tel_client.send_file(
+                    chat_id,
+                    file=chunk,
+                    caption=caption,
+                    supports_streaming=True
+                )
+                if sent_msg:
+                    if isinstance(sent_msg, list):
+                        file_ids.append(str(sent_msg[0].id))
+                    else:
+                        file_ids.append(str(sent_msg.id))
+            else:
+                sent_msg = await tel_client.send_file(
+                    chat_id,
+                    file=chunk[0],
+                    caption=caption,
+                    supports_streaming=True
+                )
+                if sent_msg:
+                    file_ids.append(str(getattr(sent_msg, 'id', sent_msg)))
+        except Exception as e:
+            main_logger.warning(f"Failed to send media chunk: {e}")
+
+    for path in local_files:
+        try:
+            Path(path).unlink()
+        except Exception:
+            pass
+
+    if not file_ids:
+        raise Exception("Failed to publish media group to channel")
+
+    return str(file_ids[0])
 
 
 async def forward_cached_media(tel_client: TelegramClient, chat_id, file_id: str, title: str):

@@ -38,34 +38,34 @@ async def fetch_erome_album_details(album_url: str):
                 else:
                     title = title_tag.get_text(strip=True)
 
-            # Extract video URLs robustly
-            video_url = None
+            # Extract multiple video URLs robustly
+            videos = []
             for video in soup.find_all('video'):
                 for source in video.find_all('source'):
                     src = source.get('src')
                     if src and ('mp4' in src or 'v.erome.com' in src):
-                        video_url = src
-                        break
-                if video_url:
-                    break
-
+                        if src not in videos:
+                            videos.append(src)
                 v_src = video.get('src')
                 if v_src and ('mp4' in v_src or 'v.erome.com' in v_src):
-                    video_url = v_src
-                    break
+                    if v_src not in videos:
+                        videos.append(v_src)
 
-            if not video_url:
+            if not videos:
                 for tag in soup.find_all(['source', 'a', 'div', 'iframe']):
                     src = tag.get('src') or tag.get('href') or tag.get('data-video')
                     if src and ('v.erome.com' in src or '.mp4' in src):
-                        video_url = src
-                        break
+                        if src not in videos:
+                            videos.append(src)
 
-            if video_url and not video_url.startswith('http'):
-                if video_url.startswith('//'):
-                    video_url = "https:" + video_url
-                else:
-                    video_url = "https://www.erome.com" + video_url
+            for idx, v_url in enumerate(videos):
+                if v_url and not v_url.startswith('http'):
+                    if v_url.startswith('//'):
+                        videos[idx] = "https:" + v_url
+                    else:
+                        videos[idx] = "https://www.erome.com" + v_url
+
+            video_url = videos[0] if videos else None
 
             # Extract images from media groups / album containers
             images = []
@@ -82,12 +82,13 @@ async def fetch_erome_album_details(album_url: str):
                         if src not in images and not any(ext in src.lower() for ext in ['.svg', '.ico', 'avatar', 'logo']):
                             images.append(src)
 
-            media_type = "video" if video_url else ("photo" if images else "unknown")
+            media_type = "video" if videos else ("photo" if images else "unknown")
 
             result = {
                 "url": album_url,
                 "media_type": media_type,
                 "video_url": video_url,
+                "videos": videos[:10],
                 "images": images[:20],
                 "title": title,
             }
@@ -95,8 +96,8 @@ async def fetch_erome_album_details(album_url: str):
             log_event(
                 events_logger,
                 action="fetch_erome_album_details",
-                status="success" if (video_url or images) else "no_media",
-                details={"url": album_url, "has_video": bool(video_url), "images_count": len(images)},
+                status="success" if (videos or images) else "no_media",
+                details={"url": album_url, "videos_count": len(videos), "images_count": len(images)},
             )
             return result
 
