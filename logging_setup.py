@@ -3,15 +3,25 @@ import logging.handlers
 import json
 import sys
 import os
+import contextvars
 from datetime import datetime
 from typing import Any, Dict, Optional
 from pathlib import Path
+
+# Context variables for async/thread-safe logging context
+request_id_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("request_id", default=None)
+user_id_var: contextvars.ContextVar[Optional[int]] = contextvars.ContextVar("user_id", default=None)
+action_var: contextvars.ContextVar[Optional[str]] = contextvars.ContextVar("action", default=None)
 
 
 class JSONLFormatter(logging.Formatter):
     """Formatter that outputs structured JSONL logs."""
 
     def format(self, record: logging.LogRecord) -> str:
+        req_id = getattr(record, "request_id", None) or request_id_var.get()
+        u_id = getattr(record, "user_id", None) or user_id_var.get()
+        act = getattr(record, "action", None) or action_var.get()
+
         log_entry: Dict[str, Any] = {
             "timestamp": datetime.utcnow().isoformat() + "Z",
             "level": record.levelname,
@@ -22,12 +32,12 @@ class JSONLFormatter(logging.Formatter):
             "line": record.lineno,
         }
 
-        if hasattr(record, "request_id"):
-            log_entry["request_id"] = record.request_id
-        if hasattr(record, "user_id"):
-            log_entry["user_id"] = record.user_id
-        if hasattr(record, "action"):
-            log_entry["action"] = record.action
+        if req_id:
+            log_entry["request_id"] = req_id
+        if u_id:
+            log_entry["user_id"] = u_id
+        if act:
+            log_entry["action"] = act
         if hasattr(record, "status"):
             log_entry["status"] = record.status
         if hasattr(record, "duration_ms"):
@@ -45,12 +55,16 @@ class HumanFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         base = super().format(record)
-        if hasattr(record, "request_id"):
-            base = f"[{record.request_id}] {base}"
-        if hasattr(record, "user_id"):
-            base = f"[user:{record.user_id}] {base}"
-        if hasattr(record, "action"):
-            base = f"[{record.action}] {base}"
+        req_id = getattr(record, "request_id", None) or request_id_var.get()
+        u_id = getattr(record, "user_id", None) or user_id_var.get()
+        act = getattr(record, "action", None) or action_var.get()
+
+        if req_id:
+            base = f"[{req_id}] {base}"
+        if u_id:
+            base = f"[user:{u_id}] {base}"
+        if act:
+            base = f"[{act}] {base}"
         return base
 
 
@@ -121,7 +135,7 @@ def get_loggers() -> tuple[logging.Logger, logging.Logger]:
 
 
 class LogContext:
-    """Context manager for adding structured fields to log records."""
+    """Context manager for adding structured fields to log records using contextvars."""
 
     def __init__(
         self,
@@ -134,24 +148,23 @@ class LogContext:
         self.request_id = request_id
         self.user_id = user_id
         self.action = action
-        self.old_factory = logging.getLogRecordFactory()
+        self.tokens = []
 
     def __enter__(self):
-        def record_factory(*args, **kwargs):
-            record = self.old_factory(*args, **kwargs)
-            if self.request_id:
-                record.request_id = self.request_id
-            if self.user_id:
-                record.user_id = self.user_id
-            if self.action:
-                record.action = self.action
-            return record
-
-        logging.setLogRecordFactory(record_factory)
+        if self.request_id is not None:
+            self.tokens.append(request_id_var.set(self.request_id))
+        if self.user_id is not None:
+            self.tokens.append(user_id_var.set(self.user_id))
+        if self.action is not None:
+            self.tokens.append(action_var.set(self.action))
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb):
-        logging.setLogRecordFactory(self.old_factory)
+        for token in self.tokens:
+            try:
+                token.var.reset(token)
+            except Exception:
+                pass
 
 
 def log_event(
@@ -165,10 +178,11 @@ def log_event(
     level: int = logging.INFO,
 ):
     """Log a structured event with all metadata."""
-    extra = {
-        "action": action,
-        "status": status,
-    }
+    extra = {}
+    if action:
+        extra["action"] = action
+    if status:
+        extra["status"] = status
     if user_id is not None:
         extra["user_id"] = user_id
     if request_id is not None:
