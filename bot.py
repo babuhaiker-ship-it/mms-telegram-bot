@@ -6,7 +6,7 @@ from aiogram.types import Message, CallbackQuery, InlineKeyboardMarkup, InlineKe
 from aiogram.fsm.storage.memory import MemoryStorage
 
 from config import BOT_TOKEN, ADMIN_IDS, CHANNEL_ID
-from database import get_album_by_url, save_album, update_telegram_file_id
+from database import get_album_by_url, save_album, update_telegram_file_id, search_albums
 from scraper import fetch_latest_albums, fetch_album_details
 
 logging.basicConfig(level=logging.INFO)
@@ -207,6 +207,26 @@ async def cmd_add(message: Message):
         file_id = sent_msg.video.file_id
         await update_telegram_file_id(url, file_id)
         await message.answer("Successfully scraped, cached, and published!")
+
+@router.message(Command("search"))
+async def cmd_search(message: Message):
+    if not is_admin(message.from_user.id):
+        return
+    parts = message.text.split(maxsplit=1)
+    if len(parts) < 2:
+        await message.answer("Usage: /search <query>")
+        return
+    query = parts[1].strip()
+    results = await search_albums(query)
+    if not results:
+        await message.answer("No matching albums found in MongoDB cache.")
+        return
+    
+    text = f"🔍 <b>Search Results for '{query}':</b>\n\n"
+    for idx, r in enumerate(results, 1):
+        cached = "✅ Cached" if r.get('telegram_file_id') else "🟡 Pending"
+        text += f"{idx}. <b>{r['title']}</b> ({cached})\n<code>{r['url']}</code>\n\n"
+    await message.answer(text, parse_mode="HTML")
 
 async def main():
     if BOT_TOKEN == "YOUR_BOT_TOKEN":

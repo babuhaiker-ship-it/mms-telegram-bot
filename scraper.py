@@ -49,7 +49,7 @@ async def fetch_album_details(album_url: str):
         else:
             # fallback search for .mp4 link
             for a in soup.find_all('a', href=True):
-                if '.mp4' in a['href']:
+                if a.has_attr('href') and '.mp4' in a['href']:
                     video_url = a['href']
                     break
                     
