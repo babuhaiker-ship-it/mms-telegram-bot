@@ -51,6 +51,9 @@ def run_health_server():
 
 client = TelegramClient('mms_bot_session', API_ID, API_HASH)
 
+# Temporary in-memory storage for pending media selections
+PENDING_PREVIEWS = {}
+
 
 def is_admin(user_id: int) -> bool:
     if not ADMIN_IDS:
@@ -89,37 +92,41 @@ async def check_antiflood(event, action: str) -> bool:
     return True
 
 
-async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: str, details: dict, url: str) -> str:
-    media_type = details.get('media_type', 'video')
+async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: str, details: dict, url: str, mode: str = "all") -> str:
     video_url = details.get('video_url')
     images = details.get('images', [])
 
     sent_msg = None
     file_id = None
+    scratch_dir = Path(os.environ.get("TMPDIR", "/home/demo/.hermes/cache/scratch"))
+    scratch_dir.mkdir(parents=True, exist_ok=True)
 
-    if media_type == 'video' and video_url:
-        scratch_dir = Path(os.environ.get("TMPDIR", "/home/demo/.hermes/cache/scratch"))
-        scratch_dir.mkdir(parents=True, exist_ok=True)
+    # 1. Publish Video if requested and available
+    if mode in ["all", "video"] and video_url:
         local_file = scratch_dir / f"mms_video_{uuid.uuid4().hex[:8]}.mp4"
-
         try:
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
+            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": BASE_URL}
             async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as http_client:
                 async with http_client.stream("GET", video_url, headers=headers) as response:
-                    if response.status_code != 200:
-                        raise Exception(f"Failed to download video: HTTP {response.status_code}")
-                    with open(local_file, "wb") as f:
-                        async for chunk in response.aiter_bytes(chunk_size=8192):
-                            f.write(chunk)
+                    if response.status_code == 200:
+                        with open(local_file, "wb") as f:
+                            async for chunk in response.aiter_bytes(chunk_size=8192):
+                                f.write(chunk)
 
-            sent_msg = await tel_client.send_file(
-                chat_id,
-                file=str(local_file),
-                caption=title,
-                supports_streaming=True
-            )
-            if sent_msg:
-                file_id = getattr(sent_msg, 'id', None) or str(sent_msg)
+            if local_file.exists() and local_file.stat().st_size >= 10240:
+                with open(local_file, "rb") as f:
+                    header = f.read(100)
+                    if b'<!DOCTYPE' not in header and b'<html' not in header:
+                        sent_msg = await tel_client.send_file(
+                            chat_id,
+                            file=str(local_file),
+                            caption=title,
+                            supports_streaming=True
+                        )
+                        if sent_msg:
+                            file_id = getattr(sent_msg, 'id', None) or str(sent_msg)
+        except Exception as e:
+            main_logger.warning(f"Video publish failed: {e}")
         finally:
             if local_file.exists():
                 try:
@@ -127,26 +134,35 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
                 except Exception:
                     pass
 
-    elif images:
-        if len(images) == 1:
-            sent_msg = await tel_client.send_file(
-                chat_id,
-                file=images[0],
-                caption=title
-            )
-            if sent_msg:
-                file_id = getattr(sent_msg, 'id', None)
-        else:
-            sent_msg = await tel_client.send_file(
-                chat_id,
-                file=images[:10],
-                caption=title
-            )
-            if sent_msg:
-                file_id = getattr(sent_msg, 'id', None)
+    # 2. Publish Images if requested and available (download locally first to avoid SendMultiMediaRequest error)
+    if mode in ["all", "images"] and images:
+        for img_url in images[:10]:
+            img_file = scratch_dir / f"mms_img_{uuid.uuid4().hex[:8]}.jpg"
+            try:
+                headers = {"User-Agent": "Mozilla/5.0", "Referer": BASE_URL}
+                async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as http_client:
+                    img_resp = await http_client.get(img_url, headers=headers)
+                    if img_resp.status_code == 200 and len(img_resp.content) > 1000:
+                        with open(img_file, "wb") as f:
+                            f.write(img_resp.content)
+                        sent_img = await tel_client.send_file(
+                            chat_id,
+                            file=str(img_file),
+                            caption=title if not file_id else ""
+                        )
+                        if sent_img and not file_id:
+                            file_id = getattr(sent_img, 'id', None) or str(sent_img)
+            except Exception as e:
+                main_logger.warning(f"Failed to publish image {img_url}: {e}")
+            finally:
+                if img_file.exists():
+                    try:
+                        img_file.unlink()
+                    except Exception:
+                        pass
 
     if not file_id and not sent_msg:
-        raise Exception("Could not extract video or images from URL")
+        raise Exception("Could not download or publish valid video or images from URL")
 
     return str(file_id or "uploaded")
 
@@ -167,7 +183,10 @@ async def show_album_page(event, page: int, index: int = 0, is_edit: bool = Fals
         if not albums:
             text = "No albums found on this page."
             if is_edit:
-                await event.edit(text)
+                try:
+                    await event.edit(text)
+                except Exception:
+                    pass
             else:
                 await event.respond(text)
             return
@@ -192,7 +211,7 @@ async def show_album_page(event, page: int, index: int = 0, is_edit: bool = Fals
         if existing and existing.get('telegram_file_id'):
             buttons.append([Button.inline("📤 Send to Channel (Cached)", data=f"send_{page}_{index}".encode())])
         else:
-            buttons.append([Button.inline("📥 Scrape & Publish", data=f"scrape_{page}_{index}".encode())])
+            buttons.append([Button.inline("📥 Scrape & Preview", data=f"preview_{page}_{index}".encode())])
 
         nav_row = []
         if index > 0:
@@ -209,7 +228,10 @@ async def show_album_page(event, page: int, index: int = 0, is_edit: bool = Fals
         ])
 
         if is_edit:
-            await event.edit(text, parse_mode='html', buttons=buttons)
+            try:
+                await event.edit(text, parse_mode='html', buttons=buttons)
+            except Exception:
+                pass
         else:
             await event.respond(text, parse_mode='html', buttons=buttons)
 
@@ -226,7 +248,7 @@ async def cmd_start(event):
         "<b>Commands:</b>\n"
         "/fetch - Browse latest albums with interactive pagination\n"
         "/fetchold [page] - Browse older pages\n"
-        "/add [url] - Manually scrape and cache an album\n"
+        "/add [url] - Manually preview and select media to post\n"
         "/search [query] - Search saved albums (interactive)\n"
         "/stats - Show detailed statistics\n"
         "/settings - Configure bot settings\n"
@@ -333,41 +355,38 @@ async def cmd_add(event):
             await forward_cached_media(client, get_target_channel(), existing['telegram_file_id'], existing.get('title', url))
             return
 
-        await event.respond("Queued for scraping...")
+        status_msg = await event.respond("🔍 Analyzing URL and detecting media...")
 
-        async def scrape_and_publish():
-            details = await fetch_album_details(url)
-            if not details or (not details.get('video_url') and not details.get('images')):
-                raise Exception("Could not extract video or images from URL")
+        details = await fetch_album_details(url)
+        if not details or (not details.get('video_url') and not details.get('images')):
+            await status_msg.edit("❌ Could not extract video or images from URL.")
+            return
 
-            title = url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album"
-            album_data = {
-                "title": title,
-                "url": url,
-                "media_type": details.get('media_type', 'video'),
-                "video_url": details.get('video_url'),
-                "images": details.get('images', []),
-                "telegram_file_id": None,
-                "status": "pending",
-            }
-            await save_album(album_data)
+        title = url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album"
+        has_video = bool(details.get('video_url'))
+        num_images = len(details.get('images', []))
 
-            file_id = await publish_media_to_channel(client, get_target_channel(), title, details, url)
-            if file_id:
-                await update_telegram_file_id(url, file_id)
-                return {"success": True, "file_id": file_id}
-            else:
-                raise Exception("Failed to capture file_id")
+        preview_id = str(uuid.uuid4())[:8]
+        PENDING_PREVIEWS[preview_id] = {
+            "url": url,
+            "title": title,
+            "details": details
+        }
 
-        queue = get_queue()
-        task = await queue.enqueue(
-            name=f"add_{url}",
-            coro_factory=scrape_and_publish,
-            priority=5,
-            user_id=user_id,
-            metadata={"url": url},
+        text = (
+            f"✅ <b>Media Detected Successfully!</b>\n\n"
+            f"<b>Title:</b> {title}\n"
+            f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
+            f"<b>Images Found:</b> {num_images} 🖼\n\n"
+            f"<b>Select what you want to send to {CHANNEL_ID}:</b>"
         )
-        await event.respond(f"✅ Scraping queued (task: {task.id}).")
+
+        buttons = [
+            [Button.inline("📤 Get All Media", data=f"pub_all_{preview_id}".encode())],
+            [Button.inline("🎥 Video Only", data=f"pub_vid_{preview_id}".encode())],
+            [Button.inline("🖼 Images Only", data=f"pub_img_{preview_id}".encode())],
+        ]
+        await status_msg.edit(text, parse_mode='html', buttons=buttons)
 
 
 @client.on(events.NewMessage(pattern=r'^/search', func=lambda e: e.is_private))
@@ -422,6 +441,89 @@ async def cb_handler(event):
         await event.answer()
         return
 
+    # Handle preview publication selection (pub_all_, pub_vid_, pub_img_)
+    if data.startswith("pub_all_") or data.startswith("pub_vid_") or data.startswith("pub_img_"):
+        prefix, preview_id = data.split("_", 1)
+        mode_map = {"pub_all": "all", "pub_vid": "video", "pub_img": "images"}
+        mode = mode_map.get(prefix, "all")
+
+        preview = PENDING_PREVIEWS.pop(preview_id, None)
+        if not preview:
+            await event.answer("Preview session expired. Please run /add <url> again.", alert=True)
+            return
+
+        await event.answer("🚀 Publishing selected media to channel...")
+        status_msg = await event.respond("🚀 Publishing selected media to channel...")
+
+        try:
+            url = preview["url"]
+            title = preview["title"]
+            details = preview["details"]
+
+            album_data = {
+                "title": title,
+                "url": url,
+                "media_type": details.get('media_type', 'video'),
+                "video_url": details.get('video_url'),
+                "images": details.get('images', []),
+                "telegram_file_id": None,
+                "status": "pending",
+            }
+            await save_album(album_data)
+
+            file_id = await publish_media_to_channel(client, get_target_channel(), title, details, url, mode=mode)
+            if file_id:
+                await update_telegram_file_id(url, file_id)
+                await status_msg.edit(f"✅ Successfully published to {CHANNEL_ID}!")
+            else:
+                await status_msg.edit("❌ Failed to publish media.")
+        except Exception as e:
+            await status_msg.edit(f"❌ Error publishing: {e}")
+        return
+
+    if data.startswith("preview_"):
+        parts = data.split("_")
+        page = int(parts[1])
+        index = int(parts[2])
+
+        albums = await fetch_latest_albums(page=page)
+        if not albums or index >= len(albums):
+            await event.answer("Album not found.", alert=True)
+            return
+
+        item = albums[index]
+        url = item['url']
+        await event.answer("Analyzing album...")
+
+        status_msg = await event.respond(f"🔍 Analyzing {item['title']}...")
+        details = await fetch_album_details(url)
+        if not details or (not details.get('video_url') and not details.get('images')):
+            await status_msg.edit("❌ Could not extract media from URL.")
+            return
+
+        has_video = bool(details.get('video_url'))
+        num_images = len(details.get('images', []))
+        preview_id = str(uuid.uuid4())[:8]
+        PENDING_PREVIEWS[preview_id] = {
+            "url": url,
+            "title": item['title'],
+            "details": details
+        }
+
+        text = (
+            f"✅ <b>Media Detected:</b> {item['title']}\n\n"
+            f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
+            f"<b>Images Found:</b> {num_images} 🖼\n\n"
+            f"<b>Select action for {CHANNEL_ID}:</b>"
+        )
+        buttons = [
+            [Button.inline("📤 Get All Media", data=f"pub_all_{preview_id}".encode())],
+            [Button.inline("🎥 Video Only", data=f"pub_vid_{preview_id}".encode())],
+            [Button.inline("🖼 Images Only", data=f"pub_img_{preview_id}".encode())],
+        ]
+        await status_msg.edit(text, parse_mode='html', buttons=buttons)
+        return
+
     if data.startswith("scrape_") or data.startswith("send_"):
         parts = data.split("_")
         action = parts[0]
@@ -443,40 +545,35 @@ async def cb_handler(event):
             await event.respond(f"✅ Sent cached album to {get_target_channel()}")
             return
 
-        await event.answer("Queued for scraping...")
+        # Redirect to interactive preview selection
+        await event.answer("Analyzing album...")
+        status_msg = await event.respond(f"🔍 Analyzing {item['title']}...")
+        details = await fetch_album_details(url)
+        if not details or (not details.get('video_url') and not details.get('images')):
+            await status_msg.edit("❌ Could not extract media.")
+            return
 
-        async def scrape_and_publish():
-            details = await fetch_album_details(url)
-            if not details or (not details.get('video_url') and not details.get('images')):
-                raise Exception("Could not extract video or images")
+        has_video = bool(details.get('video_url'))
+        num_images = len(details.get('images', []))
+        preview_id = str(uuid.uuid4())[:8]
+        PENDING_PREVIEWS[preview_id] = {
+            "url": url,
+            "title": item['title'],
+            "details": details
+        }
 
-            album_data = {
-                "title": item['title'],
-                "url": url,
-                "media_type": details.get('media_type', 'video'),
-                "video_url": details.get('video_url'),
-                "images": details.get('images', []),
-                "telegram_file_id": None,
-                "status": "pending",
-            }
-            await save_album(album_data)
-
-            file_id = await publish_media_to_channel(client, get_target_channel(), item['title'], details, url)
-            if file_id:
-                await update_telegram_file_id(url, file_id)
-                return {"success": True, "file_id": file_id}
-            else:
-                raise Exception("Failed to capture file_id")
-
-        queue = get_queue()
-        task = await queue.enqueue(
-            name=f"scrape_publish_{url}",
-            coro_factory=scrape_and_publish,
-            priority=5,
-            user_id=event.sender_id,
-            metadata={"url": url},
+        text = (
+            f"✅ <b>Media Detected:</b> {item['title']}\n\n"
+            f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
+            f"<b>Images Found:</b> {num_images} 🖼\n\n"
+            f"<b>Select action for {CHANNEL_ID}:</b>"
         )
-        await event.respond(f"✅ Scraping queued (task: {task.id}).")
+        buttons = [
+            [Button.inline("📤 Get All Media", data=f"pub_all_{preview_id}".encode())],
+            [Button.inline("🎥 Video Only", data=f"pub_vid_{preview_id}".encode())],
+            [Button.inline("🖼 Images Only", data=f"pub_img_{preview_id}".encode())],
+        ]
+        await status_msg.edit(text, parse_mode='html', buttons=buttons)
         return
 
     if data.startswith("search_send_"):
