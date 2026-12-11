@@ -8,6 +8,26 @@ from hydrogram.types import (
     InputMediaPhoto
 )
 import httpx
+import threading
+from http.server import HTTPServer, BaseHTTPRequestHandler
+
+class HealthCheckHandler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.send_header("Content-type", "text/plain")
+        self.end_headers()
+        self.wfile.write(b"Bot is alive and running!")
+    def log_message(self, format, *args):
+        pass
+
+def run_health_server():
+    port = int(os.environ.get("PORT", 10000))
+    try:
+        server = HTTPServer(("0.0.0.0", port), HealthCheckHandler)
+        main_logger.info(f"Health check HTTP server started on port {port}")
+        server.serve_forever()
+    except Exception as e:
+        main_logger.error(f"Health server error: {e}")
 
 from config import (
     BOT_TOKEN, API_ID, API_HASH, ADMIN_IDS, CHANNEL_ID, BASE_URL,
@@ -782,6 +802,9 @@ async def main():
         return
 
     main_logger.info("Starting MMS Scraper Bot (Hydrogram)...")
+
+    # Start background health server for Render port binding
+    threading.Thread(target=run_health_server, daemon=True).start()
 
     await init_queue(max_concurrency=QUEUE_MAX_CONCURRENCY)
     await init_antiflood(
