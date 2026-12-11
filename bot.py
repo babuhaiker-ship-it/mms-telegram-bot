@@ -32,6 +32,12 @@ main_logger, events_logger = setup_logging(
     log_level=LOG_LEVEL,
 )
 
+import asyncio
+try:
+    asyncio.get_event_loop()
+except RuntimeError:
+    asyncio.set_event_loop(asyncio.new_event_loop())
+
 app = Client(
     "mms_bot",
     api_id=API_ID,
