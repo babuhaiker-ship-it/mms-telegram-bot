@@ -821,6 +821,14 @@ async def main():
 
     main_logger.info("Bot started successfully (Hydrogram)")
 
+    # Clear any conflicting webhooks so long-polling receives updates
+    try:
+        async with httpx.AsyncClient() as client:
+            await client.get(f"https://api.telegram.org/bot{BOT_TOKEN}/deleteWebhook?drop_pending_updates=true")
+            main_logger.info("Cleared any active Telegram webhooks for polling")
+    except Exception as e:
+        main_logger.warning(f"Failed to clear webhook: {e}")
+
     try:
         await app.start()
         main_logger.info("Hydrogram client started, idling...")
