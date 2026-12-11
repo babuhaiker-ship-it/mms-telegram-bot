@@ -58,6 +58,14 @@ def is_admin(user_id: int) -> bool:
     return user_id in ADMIN_IDS
 
 
+def get_target_channel():
+    if isinstance(CHANNEL_ID, int):
+        return CHANNEL_ID
+    if str(CHANNEL_ID).lstrip('-').isdigit():
+        return int(CHANNEL_ID)
+    return CHANNEL_ID
+
+
 def generate_request_id() -> str:
     return str(uuid.uuid4())[:8]
 
@@ -81,7 +89,7 @@ async def check_antiflood(event, action: str) -> bool:
     return True
 
 
-async def publish_media_to_channel(tel_client: TelegramClient, chat_id: str, title: str, details: dict, url: str) -> str:
+async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: str, details: dict, url: str) -> str:
     media_type = details.get('media_type', 'video')
     video_url = details.get('video_url')
     images = details.get('images', [])
@@ -143,7 +151,7 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id: str, tit
     return str(file_id or "uploaded")
 
 
-async def forward_cached_media(tel_client: TelegramClient, chat_id: str, file_id: str, title: str):
+async def forward_cached_media(tel_client: TelegramClient, chat_id, file_id: str, title: str):
     try:
         await tel_client.send_message(chat_id, title, file=file_id)
     except Exception as e:
@@ -322,7 +330,7 @@ async def cmd_add(event):
         existing = await get_album_by_url(url)
         if existing and existing.get('telegram_file_id'):
             await event.respond("Found in cache! Forwarding to channel...")
-            await forward_cached_media(client, CHANNEL_ID, existing['telegram_file_id'], existing.get('title', url))
+            await forward_cached_media(client, get_target_channel(), existing['telegram_file_id'], existing.get('title', url))
             return
 
         await event.respond("Queued for scraping...")
@@ -344,7 +352,7 @@ async def cmd_add(event):
             }
             await save_album(album_data)
 
-            file_id = await publish_media_to_channel(client, CHANNEL_ID, title, details, url)
+            file_id = await publish_media_to_channel(client, get_target_channel(), title, details, url)
             if file_id:
                 await update_telegram_file_id(url, file_id)
                 return {"success": True, "file_id": file_id}
@@ -431,8 +439,8 @@ async def cb_handler(event):
 
         if action == "send" and existing and existing.get('telegram_file_id'):
             await event.answer("Forwarding from cache...")
-            await forward_cached_media(client, CHANNEL_ID, existing['telegram_file_id'], item['title'])
-            await event.respond(f"✅ Sent cached album to {CHANNEL_ID}")
+            await forward_cached_media(client, get_target_channel(), existing['telegram_file_id'], item['title'])
+            await event.respond(f"✅ Sent cached album to {get_target_channel()}")
             return
 
         await event.answer("Queued for scraping...")
@@ -453,7 +461,7 @@ async def cb_handler(event):
             }
             await save_album(album_data)
 
-            file_id = await publish_media_to_channel(client, CHANNEL_ID, item['title'], details, url)
+            file_id = await publish_media_to_channel(client, get_target_channel(), item['title'], details, url)
             if file_id:
                 await update_telegram_file_id(url, file_id)
                 return {"success": True, "file_id": file_id}
@@ -476,8 +484,8 @@ async def cb_handler(event):
         existing = await get_album_by_url(url)
         if existing and existing.get('telegram_file_id'):
             await event.answer("Forwarding from cache...")
-            await forward_cached_media(client, CHANNEL_ID, existing['telegram_file_id'], existing.get('title', url))
-            await event.respond(f"✅ Sent to {CHANNEL_ID}")
+            await forward_cached_media(client, get_target_channel(), existing['telegram_file_id'], existing.get('title', url))
+            await event.respond(f"✅ Sent to {get_target_channel()}")
         else:
             await event.answer("Not found in cache.", alert=True)
         return
