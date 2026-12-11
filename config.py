@@ -6,9 +6,15 @@ load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN", "YOUR_BOT_TOKEN")
 API_ID = int(os.getenv("API_ID", "123456"))
 API_HASH = os.getenv("API_HASH", "abcdef1234567890abcdef1234567890")
-MONGO_URI = os.getenv("MONGO_URI", "mongodb://localhost:27017")
+MONGO_URI = os.getenv("MONGO_URI", "")
 DB_NAME = os.getenv("DB_NAME", "mms_bot_db")
-USE_MONGODB = os.getenv("USE_MONGODB", "true").lower() == "true"
+
+_use_mongo_env = os.getenv("USE_MONGODB")
+if _use_mongo_env is not None:
+    USE_MONGODB = _use_mongo_env.lower() == "true"
+else:
+    USE_MONGODB = bool(MONGO_URI) and "localhost" not in MONGO_URI and "127.0.0.1" not in MONGO_URI
+
 ADMIN_IDS = [int(x) for x in os.getenv("ADMIN_IDS", "").split(",") if x.strip()]
 CHANNEL_ID = os.getenv("CHANNEL_ID", "@your_channel")
 API_TIMEOUT = int(os.getenv("API_TIMEOUT", "15"))

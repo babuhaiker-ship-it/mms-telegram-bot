@@ -262,11 +262,14 @@ _storage: Optional[StorageBackend] = None
 
 
 def get_storage() -> StorageBackend:
-    """Get the configured storage backend."""
+    """Get the configured storage backend with automatic JSON fallback."""
     global _storage
     if _storage is None:
         if USE_MONGODB:
-            _storage = MongoStorage()
+            try:
+                _storage = MongoStorage()
+            except Exception:
+                _storage = JSONStorage()
         else:
             _storage = JSONStorage()
     return _storage
