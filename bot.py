@@ -1,6 +1,7 @@
 import sys
 import os
 import uuid
+import hashlib
 import threading
 from pathlib import Path
 from http.server import HTTPServer, BaseHTTPRequestHandler
@@ -51,8 +52,8 @@ def run_health_server():
 
 client = TelegramClient('mms_bot_session', API_ID, API_HASH)
 
-# Temporary in-memory storage for pending media selections
-PENDING_PREVIEWS = {}
+# Persistent URL Hash Mapping for Previews (survives restarts)
+URL_HASH_MAP = {}
 
 
 def is_admin(user_id: int) -> bool:
@@ -134,7 +135,7 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
                 except Exception:
                     pass
 
-    # 2. Publish Images if requested and available (download locally first to avoid SendMultiMediaRequest error)
+    # 2. Publish Images if requested and available
     if mode in ["all", "images"] and images:
         for img_url in images[:10]:
             img_file = scratch_dir / f"mms_img_{uuid.uuid4().hex[:8]}.jpg"
@@ -197,7 +198,11 @@ async def show_album_page(event, page: int, index: int = 0, is_edit: bool = Fals
             index = 0
 
         item = albums[index]
-        existing = await get_album_by_url(item['url'])
+        url = item['url']
+        url_hash = hashlib.md5(url.encode()).hexdigest()
+        URL_HASH_MAP[url_hash] = url
+
+        existing = await get_album_by_url(url)
         db_status = "Cached in DB ✅" if (existing and existing.get('telegram_file_id')) else ("In DB (Pending) 🟡" if existing else "Not Scraped 🆕")
 
         text = (
@@ -211,7 +216,7 @@ async def show_album_page(event, page: int, index: int = 0, is_edit: bool = Fals
         if existing and existing.get('telegram_file_id'):
             buttons.append([Button.inline("📤 Send to Channel (Cached)", data=f"send_{page}_{index}".encode())])
         else:
-            buttons.append([Button.inline("📥 Scrape & Preview", data=f"preview_{page}_{index}".encode())])
+            buttons.append([Button.inline("📥 Scrape & Preview", data=f"preview_{url_hash}".encode())])
 
         nav_row = []
         if index > 0:
@@ -344,6 +349,8 @@ async def cmd_add(event):
         await event.respond("Usage: /add <url>")
         return
     url = parts[1].strip()
+    url_hash = hashlib.md5(url.encode()).hexdigest()
+    URL_HASH_MAP[url_hash] = url
 
     request_id = generate_request_id()
     user_id = event.sender_id
@@ -366,13 +373,6 @@ async def cmd_add(event):
         has_video = bool(details.get('video_url'))
         num_images = len(details.get('images', []))
 
-        preview_id = str(uuid.uuid4())[:8]
-        PENDING_PREVIEWS[preview_id] = {
-            "url": url,
-            "title": title,
-            "details": details
-        }
-
         text = (
             f"✅ <b>Media Detected Successfully!</b>\n\n"
             f"<b>Title:</b> {title}\n"
@@ -382,9 +382,9 @@ async def cmd_add(event):
         )
 
         buttons = [
-            [Button.inline("📤 Get All Media", data=f"pub_all_{preview_id}".encode())],
-            [Button.inline("🎥 Video Only", data=f"pub_vid_{preview_id}".encode())],
-            [Button.inline("🖼 Images Only", data=f"pub_img_{preview_id}".encode())],
+            [Button.inline("📤 Get All Media", data=f"pub_all_{url_hash}".encode())],
+            [Button.inline("🎥 Video Only", data=f"pub_vid_{url_hash}".encode())],
+            [Button.inline("🖼 Images Only", data=f"pub_img_{url_hash}".encode())],
         ]
         await status_msg.edit(text, parse_mode='html', buttons=buttons)
 
@@ -408,7 +408,9 @@ async def cmd_search(event):
         cached = "✅" if r.get('telegram_file_id') else "🟡"
         text += f"{idx}. {cached} <b>{r['title']}</b>\n<code>{r['url']}</code>\n\n"
         if r.get('telegram_file_id'):
-            buttons.append([Button.inline(f"📤 Send #{idx}", data=f"search_send_{r['url']}".encode())])
+            url_h = hashlib.md5(r['url'].encode()).hexdigest()
+            URL_HASH_MAP[url_h] = r['url']
+            buttons.append([Button.inline(f"📤 Send #{idx}", data=f"search_send_{url_h}".encode())])
     await event.respond(text, parse_mode='html', buttons=buttons)
 
 
@@ -443,22 +445,25 @@ async def cb_handler(event):
 
     # Handle preview publication selection (pub_all_, pub_vid_, pub_img_)
     if data.startswith("pub_all_") or data.startswith("pub_vid_") or data.startswith("pub_img_"):
-        prefix, preview_id = data.split("_", 1)
+        prefix, url_hash = data.split("_", 2)
         mode_map = {"pub_all": "all", "pub_vid": "video", "pub_img": "images"}
         mode = mode_map.get(prefix, "all")
 
-        preview = PENDING_PREVIEWS.pop(preview_id, None)
-        if not preview:
-            await event.answer("Preview session expired. Please run /add <url> again.", alert=True)
+        url = URL_HASH_MAP.get(url_hash)
+        if not url:
+            await event.answer("Session expired or unknown URL. Please run /add <url> again.", alert=True)
             return
 
         await event.answer("🚀 Publishing selected media to channel...")
         status_msg = await event.respond("🚀 Publishing selected media to channel...")
 
         try:
-            url = preview["url"]
-            title = preview["title"]
-            details = preview["details"]
+            details = await fetch_album_details(url)
+            if not details or (not details.get('video_url') and not details.get('images')):
+                await status_msg.edit("❌ Could not extract video or images from URL.")
+                return
+
+            title = url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album"
 
             album_data = {
                 "title": title,
@@ -482,20 +487,14 @@ async def cb_handler(event):
         return
 
     if data.startswith("preview_"):
-        parts = data.split("_")
-        page = int(parts[1])
-        index = int(parts[2])
-
-        albums = await fetch_latest_albums(page=page)
-        if not albums or index >= len(albums):
-            await event.answer("Album not found.", alert=True)
+        url_hash = data.replace("preview_", "")
+        url = URL_HASH_MAP.get(url_hash)
+        if not url:
+            await event.answer("URL mapping not found.", alert=True)
             return
 
-        item = albums[index]
-        url = item['url']
         await event.answer("Analyzing album...")
-
-        status_msg = await event.respond(f"🔍 Analyzing {item['title']}...")
+        status_msg = await event.respond("🔍 Analyzing album details...")
         details = await fetch_album_details(url)
         if not details or (not details.get('video_url') and not details.get('images')):
             await status_msg.edit("❌ Could not extract media from URL.")
@@ -503,23 +502,17 @@ async def cb_handler(event):
 
         has_video = bool(details.get('video_url'))
         num_images = len(details.get('images', []))
-        preview_id = str(uuid.uuid4())[:8]
-        PENDING_PREVIEWS[preview_id] = {
-            "url": url,
-            "title": item['title'],
-            "details": details
-        }
 
         text = (
-            f"✅ <b>Media Detected:</b> {item['title']}\n\n"
+            f"✅ <b>Media Detected:</b> {url}\n\n"
             f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
             f"<b>Images Found:</b> {num_images} 🖼\n\n"
             f"<b>Select action for {CHANNEL_ID}:</b>"
         )
         buttons = [
-            [Button.inline("📤 Get All Media", data=f"pub_all_{preview_id}".encode())],
-            [Button.inline("🎥 Video Only", data=f"pub_vid_{preview_id}".encode())],
-            [Button.inline("🖼 Images Only", data=f"pub_img_{preview_id}".encode())],
+            [Button.inline("📤 Get All Media", data=f"pub_all_{url_hash}".encode())],
+            [Button.inline("🎥 Video Only", data=f"pub_vid_{url_hash}".encode())],
+            [Button.inline("🖼 Images Only", data=f"pub_img_{url_hash}".encode())],
         ]
         await status_msg.edit(text, parse_mode='html', buttons=buttons)
         return
@@ -537,6 +530,8 @@ async def cb_handler(event):
 
         item = albums[index]
         url = item['url']
+        url_hash = hashlib.md5(url.encode()).hexdigest()
+        URL_HASH_MAP[url_hash] = url
         existing = await get_album_by_url(url)
 
         if action == "send" and existing and existing.get('telegram_file_id'):
@@ -545,7 +540,6 @@ async def cb_handler(event):
             await event.respond(f"✅ Sent cached album to {get_target_channel()}")
             return
 
-        # Redirect to interactive preview selection
         await event.answer("Analyzing album...")
         status_msg = await event.respond(f"🔍 Analyzing {item['title']}...")
         details = await fetch_album_details(url)
@@ -555,12 +549,6 @@ async def cb_handler(event):
 
         has_video = bool(details.get('video_url'))
         num_images = len(details.get('images', []))
-        preview_id = str(uuid.uuid4())[:8]
-        PENDING_PREVIEWS[preview_id] = {
-            "url": url,
-            "title": item['title'],
-            "details": details
-        }
 
         text = (
             f"✅ <b>Media Detected:</b> {item['title']}\n\n"
@@ -569,15 +557,19 @@ async def cb_handler(event):
             f"<b>Select action for {CHANNEL_ID}:</b>"
         )
         buttons = [
-            [Button.inline("📤 Get All Media", data=f"pub_all_{preview_id}".encode())],
-            [Button.inline("🎥 Video Only", data=f"pub_vid_{preview_id}".encode())],
-            [Button.inline("🖼 Images Only", data=f"pub_img_{preview_id}".encode())],
+            [Button.inline("📤 Get All Media", data=f"pub_all_{url_hash}".encode())],
+            [Button.inline("🎥 Video Only", data=f"pub_vid_{url_hash}".encode())],
+            [Button.inline("🖼 Images Only", data=f"pub_img_{url_hash}".encode())],
         ]
         await status_msg.edit(text, parse_mode='html', buttons=buttons)
         return
 
     if data.startswith("search_send_"):
-        url = data.replace("search_send_", "")
+        url_hash = data.replace("search_send_", "")
+        url = URL_HASH_MAP.get(url_hash)
+        if not url:
+            await event.answer("URL not found in session.", alert=True)
+            return
         existing = await get_album_by_url(url)
         if existing and existing.get('telegram_file_id'):
             await event.answer("Forwarding from cache...")
