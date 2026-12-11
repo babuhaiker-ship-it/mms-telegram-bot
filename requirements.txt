@@ -1,5 +1,4 @@
-hydrogram>=0.2.0
-tgcrypto>=1.2.5
+telethon>=1.30.0
 motor>=3.0.0; sys_platform != 'emscripten'
 beautifulsoup4>=4.12.0
 httpx>=0.24.0
