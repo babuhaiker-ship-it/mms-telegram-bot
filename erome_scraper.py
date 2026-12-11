@@ -38,23 +38,28 @@ async def fetch_erome_album_details(album_url: str):
                 else:
                     title = title_tag.get_text(strip=True)
 
-            # Extract video URLs
+            # Extract video URLs robustly
             video_url = None
-            # Check <video> and <source> tags
-            source_tag = soup.find('source')
-            if source_tag and source_tag.has_attr('src'):
-                video_url = source_tag['src']
-            else:
-                video_tag = soup.find('video')
-                if video_tag and video_tag.has_attr('src'):
-                    video_url = video_tag['src']
-                else:
-                    # Fallback scan for direct .mp4 links or v.erome.com
-                    for a in soup.find_all('a', href=True):
-                        href = a['href']
-                        if '.mp4' in href or 'v.erome.com' in href:
-                            video_url = href
-                            break
+            for video in soup.find_all('video'):
+                for source in video.find_all('source'):
+                    src = source.get('src')
+                    if src and ('mp4' in src or 'v.erome.com' in src):
+                        video_url = src
+                        break
+                if video_url:
+                    break
+
+                v_src = video.get('src')
+                if v_src and ('mp4' in v_src or 'v.erome.com' in v_src):
+                    video_url = v_src
+                    break
+
+            if not video_url:
+                for tag in soup.find_all(['source', 'a', 'div', 'iframe']):
+                    src = tag.get('src') or tag.get('href') or tag.get('data-video')
+                    if src and ('v.erome.com' in src or '.mp4' in src):
+                        video_url = src
+                        break
 
             if video_url and not video_url.startswith('http'):
                 if video_url.startswith('//'):
@@ -65,7 +70,6 @@ async def fetch_erome_album_details(album_url: str):
             # Extract images from media groups / album containers
             images = []
             for img in soup.find_all('img'):
-                # Erome often uses data-src or data-original for lazy loading
                 src = img.get('data-src') or img.get('data-original') or img.get('src')
                 if src:
                     if not src.startswith('http'):

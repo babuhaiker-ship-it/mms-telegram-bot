@@ -106,7 +106,13 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
     if mode in ["all", "video"] and video_url:
         local_file = scratch_dir / f"mms_video_{uuid.uuid4().hex[:8]}.mp4"
         try:
-            headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)", "Referer": BASE_URL}
+            is_erome = 'erome.com' in url.lower() or 'erome.com' in video_url.lower()
+            referer = "https://www.erome.com/" if is_erome else BASE_URL
+            headers = {
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                "Referer": referer,
+                "Accept": "*/*",
+            }
             async with httpx.AsyncClient(follow_redirects=True, timeout=60.0) as http_client:
                 async with http_client.stream("GET", video_url, headers=headers) as response:
                     if response.status_code == 200:
@@ -140,7 +146,9 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
         for img_url in images[:10]:
             img_file = scratch_dir / f"mms_img_{uuid.uuid4().hex[:8]}.jpg"
             try:
-                headers = {"User-Agent": "Mozilla/5.0", "Referer": BASE_URL}
+                is_erome = 'erome.com' in url.lower() or 'erome.com' in img_url.lower()
+                img_referer = "https://www.erome.com/" if is_erome else BASE_URL
+                headers = {"User-Agent": "Mozilla/5.0", "Referer": img_referer}
                 async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as http_client:
                     img_resp = await http_client.get(img_url, headers=headers)
                     if img_resp.status_code == 200 and len(img_resp.content) > 1000:
