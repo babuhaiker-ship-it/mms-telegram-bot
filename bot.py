@@ -255,6 +255,7 @@ async def cmd_start(event):
         "/fetchold [page] - Browse older pages\n"
         "/add [url] - Manually preview and select media to post\n"
         "/search [query] - Search saved albums (interactive)\n"
+        "/status - Concise live status bar\n"
         "/stats - Show detailed statistics\n"
         "/settings - Configure bot settings\n"
         "/poll - Trigger manual background poll\n",
@@ -307,6 +308,31 @@ async def cmd_stats(event):
         f"  Queued: {queue['queued']}\n"
         f"  Running: {queue['running']}\n"
         f"  Completed: {queue['completed']}\n"
+    )
+    await event.respond(text, parse_mode='html')
+
+
+@client.on(events.NewMessage(pattern=r'^/status', func=lambda e: e.is_private))
+async def cmd_status(event):
+    if not is_admin(event.sender_id):
+        return
+    if not await check_antiflood(event, "status"):
+        return
+
+    stats_manager = get_stats_manager()
+    stats = await stats_manager.get_full_stats()
+
+    runtime = stats["runtime"]
+    db = stats["database"]
+    queue = stats["queue"]
+    worker = stats.get("worker_status", "unknown")
+    worker_icon = "🟢" if worker == "running" else "🔴"
+
+    text = (
+        f"🟢 <b>MMS Live Status Bar</b>\n"
+        f"⏱ <code>Uptime:</code> {runtime['uptime']} | ⚡ <code>Cmds:</code> {runtime['commands_processed']}\n"
+        f"📥 <code>DB:</code> {db['total_albums']} albums ({db['cache_ratio']}% cached)\n"
+        f"⚙️ <code>Queue:</code> {queue['queued']} queued, {queue['running']} running | {worker_icon} <code>Worker:</code> {worker}"
     )
     await event.respond(text, parse_mode='html')
 
