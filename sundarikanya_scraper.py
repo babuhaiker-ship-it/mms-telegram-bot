@@ -115,20 +115,33 @@ async def fetch_sundarikanya_album_details(album_url: str):
 
             video_url = videos[0] if videos else None
 
-            # Extract images
-            images = []
-            for img in soup.find_all('img'):
-                src = img.get('data-src') or img.get('data-original') or img.get('src')
-                if src:
-                    if not src.startswith('http'):
-                        if src.startswith('//'):
-                            src = "https:" + src
-                        else:
-                            src = "https://sundarikanya.ink" + src
+            # Remove unrelated sections (related posts, sidebars, widgets, footers, comments)
+            for unneeded in soup.find_all(['div', 'aside', 'section', 'footer'], class_=lambda c: c and any(k in str(c).lower() for k in ['relpost', 'related', 'sidebar', 'footer', 'widget', 'comment', 'share'])):
+                unneeded.decompose()
 
-                    if not any(x in src.lower() for x in ['.svg', '.ico', 'avatar', 'logo', 'banner', 'wp-content/themes']):
-                        if src not in images:
-                            images.append(src)
+            entry = soup.find('div', class_='entry-content') or soup.find('article') or soup
+            images = []
+
+            # Include og:image (featured image) if valid
+            og_img = soup.find('meta', property='og:image')
+            if og_img and og_img.get('content'):
+                og_url = og_img['content']
+                if og_url.startswith('http') and not any(x in og_url.lower() for x in ['.svg', '.ico', 'avatar', 'logo']):
+                    images.append(og_url)
+
+            if entry:
+                for img in entry.find_all('img'):
+                    src = img.get('data-src') or img.get('data-original') or img.get('src')
+                    if src:
+                        if not src.startswith('http'):
+                            if src.startswith('//'):
+                                src = "https:" + src
+                            else:
+                                src = "https://sundarikanya.ink" + src
+
+                        if not any(x in src.lower() for x in ['.svg', '.ico', 'avatar', 'logo', 'banner', 'wp-content/themes', 'lazy_placeholder', 'emoji', 'minion-icon']):
+                            if src not in images:
+                                images.append(src)
 
             media_type = "video" if videos else ("photo" if images else "unknown")
 
