@@ -6,12 +6,16 @@ from config import BASE_URL, API_TIMEOUT
 from task_queue import FloodWaitError
 from logging_setup import get_loggers, log_event
 from erome_scraper import fetch_erome_album_details
+from sundarikanya_scraper import fetch_sundarikanya_latest_albums, fetch_sundarikanya_album_details
 
 logger, events_logger = get_loggers()
 
 
 async def fetch_latest_albums(page: int = 1):
-    """Fetch latest albums from a specific page."""
+    """Fetch latest albums from a specific page, supporting mmsvibex or sundarikanya."""
+    if 'sundarikanya.ink' in BASE_URL.lower():
+        return await fetch_sundarikanya_latest_albums(page=page)
+
     url = f"{BASE_URL}/page/{page}/?filter=latest" if page > 1 else f"{BASE_URL}/?filter=latest"
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 
@@ -59,6 +63,8 @@ async def fetch_album_details(album_url: str):
     """Fetch video URL and/or images from album page, delegating to domain-specific scrapers if needed."""
     if 'erome.com' in album_url.lower():
         return await fetch_erome_album_details(album_url)
+    if 'sundarikanya.ink' in album_url.lower():
+        return await fetch_sundarikanya_album_details(album_url)
 
     headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
 

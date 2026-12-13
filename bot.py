@@ -3,6 +3,7 @@ import os
 import uuid
 import hashlib
 import threading
+import asyncio
 from pathlib import Path
 from http.server import HTTPServer, BaseHTTPRequestHandler
 from telethon import TelegramClient, events, Button
@@ -50,6 +51,19 @@ def run_health_server():
     except Exception as e:
         main_logger.error(f"Health server error: {e}")
 
+async def self_ping_task():
+    """Background self-ping task to prevent free web service from sleeping after inactivity."""
+    port = int(os.environ.get("PORT", 10000))
+    url = os.environ.get("RENDER_EXTERNAL_URL") or os.environ.get("APP_URL") or f"http://127.0.0.1:{port}"
+    while True:
+        await asyncio.sleep(300)  # every 5 minutes
+        try:
+            async with httpx.AsyncClient(timeout=10.0) as hc:
+                await hc.get(url)
+                main_logger.info(f"Self-ping successful to {url}")
+        except Exception as e:
+            main_logger.warning(f"Self-ping warning: {e}")
+
 client = TelegramClient('mms_bot_session', API_ID, API_HASH)
 
 # Persistent URL Hash Mapping for Previews (survives restarts)
@@ -74,6 +88,11 @@ def generate_request_id() -> str:
     return str(uuid.uuid4())[:8]
 
 
+def make_progress_bar(percent: int) -> str:
+    filled = int(percent / 10)
+    return "█" * filled + "░" * (10 - filled)
+
+
 async def check_antiflood(event, action: str) -> bool:
     user_id = event.sender_id
     antiflood = get_antiflood()
@@ -93,12 +112,21 @@ async def check_antiflood(event, action: str) -> bool:
     return True
 
 
-async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: str, details: dict, url: str, mode: str = "all") -> str:
+async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: str, details: dict, url: str, mode: str = "all", progress_cb=None) -> str:
     video_url = details.get('video_url')
     videos = details.get('videos', [])
     if not videos and video_url:
         videos = [video_url]
     images = details.get('images', [])
+
+    if mode == "video":
+        images = []
+    elif mode == "images":
+        videos = []
+
+    total_items = len(videos[:10]) + len(images[:10])
+    if total_items == 0:
+        raise Exception("No media items found for the selected mode.")
 
     file_ids = []
     scratch_dir = Path(os.environ.get("TMPDIR", "/home/demo/.hermes/cache/scratch"))
@@ -113,9 +141,22 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
         "Accept": "*/*",
     }
 
-    # 1. Download requested videos (up to 10)
-    if mode in ["all", "video"] and videos:
-        for v_url in videos[:10]:
+    current_count = 0
+
+    async def update_progress(action_desc, current, total):
+        if progress_cb:
+            pct = int((current / max(1, total)) * 80)
+            bar = make_progress_bar(pct)
+            try:
+                await progress_cb(f"⏳ <code>[{bar}] {pct}%</code>\n{action_desc} ({current}/{total})")
+            except Exception:
+                pass
+
+    # 1. Download videos
+    if videos:
+        for idx, v_url in enumerate(videos[:10]):
+            current_count += 1
+            await update_progress(f"📥 Downloading video {idx+1}", current_count, total_items)
             local_file = scratch_dir / f"mms_video_{uuid.uuid4().hex[:8]}.mp4"
             try:
                 v_referer = "https://www.erome.com/" if 'erome.com' in v_url.lower() else referer
@@ -135,9 +176,11 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
             except Exception as e:
                 main_logger.warning(f"Video download failed {v_url}: {e}")
 
-    # 2. Download requested images (up to 10)
-    if mode in ["all", "images"] and images:
-        for img_url in images[:10]:
+    # 2. Download images
+    if images:
+        for idx, img_url in enumerate(images[:10]):
+            current_count += 1
+            await update_progress(f"📥 Downloading image {idx+1}", current_count, total_items)
             img_file = scratch_dir / f"mms_img_{uuid.uuid4().hex[:8]}.jpg"
             try:
                 img_referer = "https://www.erome.com/" if ('erome.com' in url.lower() or 'erome.com' in img_url.lower()) else BASE_URL
@@ -154,7 +197,10 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
     if not local_files:
         raise Exception("Could not download valid media files from URL")
 
-    # 3. Send media in groups of up to 10 (Telegram album limit)
+    if progress_cb:
+        await progress_cb("📤 <code>[████████░░] 85%</code>\nUploading media to Telegram channel...")
+
+    # 3. Send media in groups of up to 10
     for i in range(0, len(local_files), 10):
         chunk = local_files[i:i+10]
         caption = title if i == 0 else ""
@@ -191,6 +237,9 @@ async def publish_media_to_channel(tel_client: TelegramClient, chat_id, title: s
 
     if not file_ids:
         raise Exception("Failed to publish media group to channel")
+
+    if progress_cb:
+        await progress_cb("✅ <code>[██████████] 100%</code>\nSuccessfully published to channel!")
 
     return str(file_ids[0])
 
@@ -275,6 +324,56 @@ async def show_album_page(event, page: int, index: int = 0, is_edit: bool = Fals
             await event.respond(text, parse_mode='html', buttons=buttons)
 
 
+# ==================== COMMON URL HANDLER ====================
+
+async def process_url_request(event, url: str):
+    url_hash = hashlib.md5(url.encode()).hexdigest()
+    URL_HASH_MAP[url_hash] = url
+
+    request_id = generate_request_id()
+    user_id = event.sender_id
+
+    with LogContext(main_logger, request_id=request_id, user_id=user_id, action="process_url_request"):
+        existing = await get_album_by_url(url)
+        if existing and existing.get('telegram_file_id'):
+            await event.respond("Found in cache! Forwarding to channel...")
+            await forward_cached_media(client, get_target_channel(), existing['telegram_file_id'], existing.get('title', url))
+            return
+
+        status_msg = await event.respond("🔍 Analyzing URL and detecting media...")
+
+        details = await fetch_album_details(url)
+        if not details or (not details.get('video_url') and not details.get('images') and not details.get('videos')):
+            await status_msg.edit("❌ Could not extract video or images from URL.")
+            return
+
+        title = details.get('title') or (url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album")
+        has_video = bool(details.get('video_url') or details.get('videos'))
+        num_images = len(details.get('images', []))
+
+        stats_mgr = get_stats_manager()
+        full_stats = await stats_mgr.get_full_stats()
+        rt = full_stats["runtime"]
+        db_info = full_stats["database"]
+        status_bar = f"📊 <code>DB: {db_info['total_albums']} | Uptime: {rt['uptime']}</code>\n"
+
+        text = (
+            f"{status_bar}\n"
+            f"✅ <b>Media Detected Successfully!</b>\n\n"
+            f"<b>Title:</b> {title}\n"
+            f"<b>Videos Found:</b> {'🎥 Yes' if has_video else '0'}\n"
+            f"<b>Images Found:</b> {num_images} 🖼\n\n"
+            f"<b>Select what you want to send to {CHANNEL_ID}:</b>"
+        )
+
+        buttons = [
+            [Button.inline("📤 Get All Media", data=f"pub_all_{url_hash}".encode())],
+            [Button.inline("🎥 Video Only", data=f"pub_vid_{url_hash}".encode())],
+            [Button.inline("🖼 Images Only", data=f"pub_img_{url_hash}".encode())],
+        ]
+        await status_msg.edit(text, parse_mode='html', buttons=buttons)
+
+
 # ==================== COMMANDS ====================
 
 @client.on(events.NewMessage(pattern=r'^/start', func=lambda e: e.is_private))
@@ -284,7 +383,8 @@ async def cmd_start(event):
         return
     await event.respond(
         "🤖 <b>MMS Scraper Admin Panel (Telethon)</b>\n\n"
-        "<b>Commands:</b>\n"
+        "<b>Usage & Commands:</b>\n"
+        "• <b>Send any link directly</b> (no /add needed) to instantly preview & post!\n"
         "/fetch - Browse latest albums with interactive pagination\n"
         "/fetchold [page] - Browse older pages\n"
         "/add [url] - Manually preview and select media to post\n"
@@ -406,54 +506,25 @@ async def cmd_add(event):
         return
     parts = event.text.split(maxsplit=1)
     if len(parts) < 2:
-        await event.respond("Usage: /add <url>")
+        await event.respond("Usage: /add <url> (or simply send any link directly!)")
         return
     url = parts[1].strip()
-    url_hash = hashlib.md5(url.encode()).hexdigest()
-    URL_HASH_MAP[url_hash] = url
+    await process_url_request(event, url)
 
-    request_id = generate_request_id()
-    user_id = event.sender_id
 
-    with LogContext(main_logger, request_id=request_id, user_id=user_id, action="add"):
-        existing = await get_album_by_url(url)
-        if existing and existing.get('telegram_file_id'):
-            await event.respond("Found in cache! Forwarding to channel...")
-            await forward_cached_media(client, get_target_channel(), existing['telegram_file_id'], existing.get('title', url))
-            return
-
-        status_msg = await event.respond("🔍 Analyzing URL and detecting media...")
-
-        details = await fetch_album_details(url)
-        if not details or (not details.get('video_url') and not details.get('images')):
-            await status_msg.edit("❌ Could not extract video or images from URL.")
-            return
-
-        title = url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album"
-        has_video = bool(details.get('video_url'))
-        num_images = len(details.get('images', []))
-
-        stats_mgr = get_stats_manager()
-        full_stats = await stats_mgr.get_full_stats()
-        rt = full_stats["runtime"]
-        db_info = full_stats["database"]
-        status_bar = f"📊 <code>DB: {db_info['total_albums']} | Uptime: {rt['uptime']}</code>\n"
-
-        text = (
-            f"{status_bar}\n"
-            f"✅ <b>Media Detected Successfully!</b>\n\n"
-            f"<b>Title:</b> {title}\n"
-            f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
-            f"<b>Images Found:</b> {num_images} 🖼\n\n"
-            f"<b>Select what you want to send to {CHANNEL_ID}:</b>"
-        )
-
-        buttons = [
-            [Button.inline("📤 Get All Media", data=f"pub_all_{url_hash}".encode())],
-            [Button.inline("🎥 Video Only", data=f"pub_vid_{url_hash}".encode())],
-            [Button.inline("🖼 Images Only", data=f"pub_img_{url_hash}".encode())],
-        ]
-        await status_msg.edit(text, parse_mode='html', buttons=buttons)
+@client.on(events.NewMessage(func=lambda e: e.is_private and e.text and not e.text.startswith('/') and ('http://' in e.text or 'https://' in e.text)))
+async def handle_direct_link(event):
+    if not is_admin(event.sender_id):
+        return
+    words = event.text.split()
+    url = None
+    for w in words:
+        if w.startswith('http://') or w.startswith('https://'):
+            url = w.strip()
+            break
+    if not url:
+        return
+    await process_url_request(event, url)
 
 
 @client.on(events.NewMessage(pattern=r'^/search', func=lambda e: e.is_private))
@@ -510,7 +581,7 @@ async def cb_handler(event):
         await event.answer()
         return
 
-    # Handle preview publication selection (pub_all_, pub_vid_, pub_img_)
+    # Handle preview publication selection with real-time progress bar (pub_all_, pub_vid_, pub_img_)
     if data.startswith("pub_all_") or data.startswith("pub_vid_") or data.startswith("pub_img_"):
         prefix, url_hash = data.rsplit("_", 1)
         mode_map = {"pub_all": "all", "pub_vid": "video", "pub_img": "images"}
@@ -518,19 +589,25 @@ async def cb_handler(event):
 
         url = URL_HASH_MAP.get(url_hash)
         if not url:
-            await event.answer("Session expired or unknown URL. Please run /add <url> again.", alert=True)
+            await event.answer("Session expired or unknown URL. Please send the link again.", alert=True)
             return
 
-        await event.answer("🚀 Publishing selected media to channel...")
-        status_msg = await event.respond("🚀 Publishing selected media to channel...")
+        await event.answer("🚀 Publishing selected media...")
+        status_msg = await event.respond("⏳ <code>[░░░░░░░░░░] 0%</code>\nPreparing download...")
+
+        async def prog_cb(text):
+            try:
+                await status_msg.edit(text, parse_mode='html')
+            except Exception:
+                pass
 
         try:
             details = await fetch_album_details(url)
-            if not details or (not details.get('video_url') and not details.get('images')):
+            if not details or (not details.get('video_url') and not details.get('images') and not details.get('videos')):
                 await status_msg.edit("❌ Could not extract video or images from URL.")
                 return
 
-            title = url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album"
+            title = details.get('title') or (url.split('/')[-2].replace('-', ' ').title() if len(url.split('/')) > 2 else "MMS Album")
 
             album_data = {
                 "title": title,
@@ -543,7 +620,7 @@ async def cb_handler(event):
             }
             await save_album(album_data)
 
-            file_id = await publish_media_to_channel(client, get_target_channel(), title, details, url, mode=mode)
+            file_id = await publish_media_to_channel(client, get_target_channel(), title, details, url, mode=mode, progress_cb=prog_cb)
             if file_id:
                 await update_telegram_file_id(url, file_id)
                 await status_msg.edit(f"✅ Successfully published to {CHANNEL_ID}!")
@@ -563,16 +640,16 @@ async def cb_handler(event):
         await event.answer("Analyzing album...")
         status_msg = await event.respond("🔍 Analyzing album details...")
         details = await fetch_album_details(url)
-        if not details or (not details.get('video_url') and not details.get('images')):
+        if not details or (not details.get('video_url') and not details.get('images') and not details.get('videos')):
             await status_msg.edit("❌ Could not extract media from URL.")
             return
 
-        has_video = bool(details.get('video_url'))
+        has_video = bool(details.get('video_url') or details.get('videos'))
         num_images = len(details.get('images', []))
 
         text = (
             f"✅ <b>Media Detected:</b> {url}\n\n"
-            f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
+            f"<b>Videos Found:</b> {'🎥 Yes' if has_video else '0'}\n"
             f"<b>Images Found:</b> {num_images} 🖼\n\n"
             f"<b>Select action for {CHANNEL_ID}:</b>"
         )
@@ -610,16 +687,16 @@ async def cb_handler(event):
         await event.answer("Analyzing album...")
         status_msg = await event.respond(f"🔍 Analyzing {item['title']}...")
         details = await fetch_album_details(url)
-        if not details or (not details.get('video_url') and not details.get('images')):
+        if not details or (not details.get('video_url') and not details.get('images') and not details.get('videos')):
             await status_msg.edit("❌ Could not extract media.")
             return
 
-        has_video = bool(details.get('video_url'))
+        has_video = bool(details.get('video_url') or details.get('videos'))
         num_images = len(details.get('images', []))
 
         text = (
             f"✅ <b>Media Detected:</b> {item['title']}\n\n"
-            f"<b>Videos Found:</b> {'1 🎥' if has_video else '0'}\n"
+            f"<b>Videos Found:</b> {'🎥 Yes' if has_video else '0'}\n"
             f"<b>Images Found:</b> {num_images} 🖼\n\n"
             f"<b>Select action for {CHANNEL_ID}:</b>"
         )
@@ -661,6 +738,9 @@ async def main():
     # Start background health server for Render port binding
     threading.Thread(target=run_health_server, daemon=True).start()
 
+    # Start background self-ping task to prevent 12-hour sleep/spin-down
+    asyncio.create_task(self_ping_task())
+
     await init_queue(max_concurrency=QUEUE_MAX_CONCURRENCY)
     await init_antiflood(
         default_rate=ANTIFLOOD_RATE,
@@ -682,12 +762,17 @@ async def main():
     except Exception as e:
         main_logger.warning(f"Failed to clear webhook: {e}")
 
-    main_logger.info("Starting Telethon client with bot token...")
-    await client.start(bot_token=BOT_TOKEN)
-    main_logger.info("Telethon client started successfully, running until disconnected...")
-    await client.run_until_disconnected()
+    # Robust reconnect loop for Telethon to prevent going offline
+    while True:
+        try:
+            main_logger.info("Starting Telethon client with bot token...")
+            await client.start(bot_token=BOT_TOKEN)
+            main_logger.info("Telethon client started successfully, running until disconnected...")
+            await client.run_until_disconnected()
+        except Exception as e:
+            main_logger.error(f"Telethon disconnected with error: {e}. Reconnecting in 10 seconds...")
+            await asyncio.sleep(10)
 
 
 if __name__ == "__main__":
-    import asyncio
     asyncio.run(main())
